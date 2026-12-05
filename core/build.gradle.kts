@@ -87,6 +87,7 @@ android {
     }
 
     buildFeatures.aidl = true
+    testOptions.unitTests.isIncludeAndroidResources = true
 }
 
 // Register the download output as a generated assets source for every
@@ -229,6 +230,7 @@ dependencies {
     coreLibraryDesugaring(libs.desugar)
     ksp(libs.androidx.room.compiler)
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.espresso.core)

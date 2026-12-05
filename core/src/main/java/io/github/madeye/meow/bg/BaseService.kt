@@ -32,6 +32,7 @@ object BaseService {
     }
 
     private val _localState = MutableStateFlow(State.Stopped)
+    private val processStopGate = StopGate()
 
     /**
      * The state of the service in *this* process, observable without binding.
@@ -44,7 +45,12 @@ object BaseService {
 
     interface ExpectedException
 
-    class Data internal constructor(private val service: Interface) {
+    class Data internal constructor(
+        private val service: Interface,
+        internal val stopGate: StopGate = processStopGate,
+        internal val newStopDeadline: () -> StopDeadline,
+    ) {
+        internal val stopOwner = Any()
         @Volatile var state = State.Stopped
             set(value) {
                 field = value
@@ -268,15 +274,17 @@ object BaseService {
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
+            val data = data
             if (data.state == State.Stopping) return
-            data.changeState(State.Stopping)
-            if (restart) data.notification?.showConnecting()
+            // onRevoke can arrive on Binder while Main is blocked in JNI.
+            val deadline = data.stopGate.arm(data.stopOwner, data.newStopDeadline) ?: return
             GlobalScope.launch(Dispatchers.Main.immediate) {
+                data.changeState(State.Stopping)
+                if (restart) data.notification?.showConnecting()
                 data.connectingJob?.cancelAndJoin()
                 this@Interface as Service
                 coroutineScope {
                     killProcesses(this)
-                    val data = data
                     if (data.closeReceiverRegistered) {
                         unregisterReceiver(data.closeReceiver)
                         data.closeReceiverRegistered = false
@@ -294,6 +302,7 @@ object BaseService {
                     data.notification?.destroy()
                     data.notification = null
                 }
+                if (!data.stopGate.finish(deadline)) return@launch
                 data.changeState(State.Stopped, msg)
                 if (restart) startRunner() else stopSelf()
             }
@@ -313,7 +322,7 @@ object BaseService {
             val notification = data.notification
                 ?: createNotification().also { data.notification = it }
             notification.startForeground()
-            if (data.state != State.Stopped) return Service.START_NOT_STICKY
+            if (data.state != State.Stopped || data.stopGate.armed) return Service.START_NOT_STICKY
             // Every real start carries an intent: VpnService.start's, or the
             // system's always-on one. A null intent is the system re-creating
             // :vpn after its process died, which it does despite
@@ -326,6 +335,7 @@ object BaseService {
                 (this as Service).stopSelf(startId)
                 return Service.START_NOT_STICKY
             }
+            if (!data.stopGate.claim(data.stopOwner)) return Service.START_NOT_STICKY
 
             val profile = Core.currentProfile
             this as Context
@@ -350,7 +360,9 @@ object BaseService {
             data.connectingJob = GlobalScope.launch(Dispatchers.Main.immediate) {
                 try {
                     preInit()
+                    if (data.stopGate.armed) return@launch
                     startProcesses()
+                    if (data.stopGate.armed) return@launch
                     data.changeState(State.Connected)
                     if (data.reloadPending) {
                         data.reloadPending = false

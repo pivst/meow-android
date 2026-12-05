@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import androidx.core.content.ContextCompat
 import io.github.madeye.meow.Core
 import io.github.madeye.meow.preference.DataStore
@@ -26,6 +27,8 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         private const val PRIVATE_VLAN4_ROUTER = "172.19.0.2"
         private const val PRIVATE_VLAN6_CLIENT = "fdfe:dcba:9876::1"
         private const val PRIVATE_VLAN6_ROUTER = "fdfe:dcba:9876::2"
+        // Bounds the wait for the native session join during stop.
+        private const val STOP_TIMEOUT_MILLIS = 30_000L
 
         /** `android.os.Process.INVALID_UID`, a constant that only exists from API 29. */
         private const val INVALID_UID = -1
@@ -63,7 +66,10 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         override fun getLocalizedMessage() = "Reboot required"
     }
 
-    override val data = BaseService.Data(this)
+    override val data = BaseService.Data(this) {
+        // The manifest runs this service in the dedicated :vpn process.
+        StopDeadline(STOP_TIMEOUT_MILLIS) { Process.killProcess(Process.myPid()) }
+    }
     override val tag: String get() = "MeowVpnService"
     override fun createNotification(): ServiceNotification =
         ServiceNotification(this, "service-vpn")
