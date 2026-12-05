@@ -38,7 +38,7 @@ data class HomeUiState(
 ) {
     val isConnected: Boolean get() = state == BaseService.State.Connected
 
-    /** The switch is inert mid-transition, matching the old Flutter behaviour. */
+    /** Route-mode changes wait until the connection transition finishes. */
     val isBusy: Boolean
         get() = state == BaseService.State.Connecting || state == BaseService.State.Stopping
 }

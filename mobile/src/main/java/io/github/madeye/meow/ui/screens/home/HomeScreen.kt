@@ -156,7 +156,7 @@ fun HomeScreen(
  * as during one.
  */
 @Composable
-private fun StatusCard(
+internal fun StatusCard(
     state: HomeUiState,
     onToggle: (Boolean) -> Unit,
     onSelectRouteMode: (RouteMode) -> Unit,
@@ -204,18 +204,33 @@ private fun StatusCard(
                     color = colors.mutedText,
                 )
             }
-            if (state.isBusy) {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-            } else {
-                val toggleLabel = stringResource(R.string.home_vpn_toggle)
-                Switch(
-                    checked = state.isConnected,
-                    onCheckedChange = onToggle,
-                    enabled = state.hasProfile || state.isConnected,
-                    modifier = Modifier
-                        .testTag("vpn_switch")
-                        .semantics { contentDescription = toggleLabel },
-                )
+            when (state.state) {
+                BaseService.State.Connecting -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        TextButton(
+                            onClick = { onToggle(false) },
+                            modifier = Modifier.testTag("vpn_cancel"),
+                        ) {
+                            Text(stringResource(R.string.common_cancel))
+                        }
+                    }
+                }
+
+                BaseService.State.Stopping ->
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+
+                else -> {
+                    val toggleLabel = stringResource(R.string.home_vpn_toggle)
+                    Switch(
+                        checked = state.isConnected,
+                        onCheckedChange = onToggle,
+                        enabled = state.hasProfile || state.isConnected,
+                        modifier = Modifier
+                            .testTag("vpn_switch")
+                            .semantics { contentDescription = toggleLabel },
+                    )
+                }
             }
         }
         HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 14.dp))
