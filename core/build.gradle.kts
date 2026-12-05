@@ -132,6 +132,10 @@ cargo {
             spec.environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
             val ndkToolchainFile = android.ndkDirectory.resolve("build/cmake/android.toolchain.cmake")
             val cmakeMinSdk = android.defaultConfig.minSdk ?: 21
+            // bindgen runs on the host: use NDK headers and target layout,
+            // not macOS headers (meow-lwip requires Android's endian.h).
+            val ndkSysroot = android.ndkDirectory.resolve("toolchains/llvm/prebuilt")
+                .listFiles()!!.single { it.resolve("sysroot").isDirectory }.resolve("sysroot")
             mapOf(
                 "armv7-linux-androideabi" to "armeabi-v7a",
                 "aarch64-linux-android" to "arm64-v8a",
@@ -151,6 +155,10 @@ cargo {
                     """.trimIndent() + "\n"
                 )
                 spec.environment("CMAKE_TOOLCHAIN_FILE_$triple", wrapper.absolutePath)
+                spec.environment(
+                    "BINDGEN_EXTRA_CLANG_ARGS_$triple",
+                    """--sysroot="${ndkSysroot.invariantSeparatorsPath}" --target=$triple$cmakeMinSdk""",
+                )
             }
             // boring-sys defaults to `cargo:rustc-link-lib=c++` on Android,
             // which the NDK resolves to libc++_shared.so — a library the APK

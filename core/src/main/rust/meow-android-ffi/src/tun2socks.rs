@@ -151,6 +151,8 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     let (mut stack, mut tcp_listener, udp_socket) =
         lwip::NetStack::with_buffer_size(1024, 256).map_err(|e| io::Error::other(e.to_string()))?;
 
+    let mut core_done = stack.core_done();
+
     let (udp_write, mut udp_read) = udp_socket.split();
 
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(256);
@@ -167,10 +169,6 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     let reply_readers_lwip = reply_readers.clone();
     let flow_tasks_lwip = flow_tasks.clone();
     let flow_tasks_dns = flow_tasks.clone();
-    // lwip's Rust listener/socket wrappers are backed by C callbacks that
-    // mutate Rust queues and wakers through raw pointers. Keep all wrapper
-    // polling and UDP writes on one task; detached tasks only own accepted
-    // streams or proxy-side work.
     let lwip_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -373,6 +371,13 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     abort_flow_tasks(&flow_tasks).await;
     tun_writer_handle.abort();
     let _ = tun_writer_handle.await;
+
+    // The shared core owns process-global lwIP state. Its teardown must
+    // finish before start can publish another TUN session.
+    core_done
+        .wait_for(|done| *done)
+        .await
+        .map_err(io::Error::other)?;
 
     logging::bridge_log("tun2socks: exiting");
     Ok(())
@@ -1276,3 +1281,7 @@ mod tests {
         assert!(untouched.process.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tun_stack_tests.rs"]
+mod tun_stack_tests;
