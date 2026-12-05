@@ -76,6 +76,8 @@ fn warn_capped(slot: &AtomicU64, msg: &str) {
 }
 
 pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
+    // Serialize fd setup and handle publication with the owner's stop.
+    let mut task = TUN2SOCKS_TASK.lock();
     if TUN2SOCKS_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -100,7 +102,7 @@ pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
         TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
         logging::bridge_log("tun2socks exited");
     });
-    *TUN2SOCKS_TASK.lock() = Some(handle);
+    *task = Some(handle);
 
     Ok(())
 }
@@ -115,30 +117,33 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Request shutdown and block until the session's reader/writer tasks have
-/// stopped using the TUN fd (bounded by `TUN2SOCKS_STOP_TIMEOUT`).
+/// A runtime caller requests shutdown. The fd owner joins before closing it.
 pub fn stop() {
-    TUN2SOCKS_STOP_REQUESTED.store(true, Ordering::SeqCst);
-    TUN2SOCKS_STOP_NOTIFY.notify_waiters();
-    let Some(handle) = TUN2SOCKS_TASK.lock().take() else {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // A worker must not block on the owner, who may be joining this task.
+        request_stop();
+        return;
+    }
+    let mut task = TUN2SOCKS_TASK.lock();
+    request_stop();
+    let Some(mut handle) = task.take() else {
         return;
     };
-    // Only block from a non-runtime thread (JNI callers); block_on would
-    // panic inside a tokio worker.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return;
-    }
-    // `timeout()` registers with the current runtime's timer, and a JNI
-    // thread is only inside one within `block_on` — so build it there. Built
-    // as the argument it panicked ("no reactor running") on every stop, and
-    // a panic cannot unwind out of a JNI entry point: :vpn aborted.
-    let rt = crate::get_runtime();
-    if rt
-        .block_on(async move { tokio::time::timeout(TUN2SOCKS_STOP_TIMEOUT, handle).await })
-        .is_err()
-    {
-        logging::bridge_log("tun2socks: stop timed out waiting for shutdown");
-    }
+    // Keep start and other owners out until the current task releases the fd.
+    crate::get_runtime().block_on(async {
+        if tokio::time::timeout(TUN2SOCKS_STOP_TIMEOUT, &mut handle)
+            .await
+            .is_err()
+        {
+            logging::bridge_log("tun2socks: waiting for shutdown beyond budget");
+            let _ = handle.await;
+        }
+    });
+}
+
+fn request_stop() {
+    TUN2SOCKS_STOP_REQUESTED.store(true, Ordering::SeqCst);
+    TUN2SOCKS_STOP_NOTIFY.notify_waiters();
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +837,102 @@ mod tests {
     use crate::test_support::{dns_query, from_the_profile_nameserver, txt_nameserver, SERIAL};
     use std::time::Instant;
 
+    #[test]
+    fn runtime_stop_leaves_the_join_for_the_fd_owner() {
+        let _serial = SERIAL.lock();
+        let rt = crate::get_runtime();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let task = rt.spawn(async move {
+            let _ = blocked.await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        *TUN2SOCKS_TASK.lock() = Some(task);
+
+        rt.block_on(async { stop() });
+        let retained = TUN2SOCKS_TASK.lock().is_some();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                entered_tx.send(()).unwrap();
+                stop();
+                returned_tx.send(()).unwrap();
+            });
+            entered_rx.recv().unwrap();
+            let early = returned_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+            release.send(()).unwrap();
+            if !early {
+                returned_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            eprintln!(
+                "runtime stop retained join={retained}, owner returned before release={early}"
+            );
+            assert!(
+                retained && !early,
+                "fd owner returned before session finished"
+            );
+        });
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn native_stop_deadline_does_not_detach_the_session() {
+        let _serial = SERIAL.lock();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let task = crate::get_runtime().spawn(async move {
+            let _ = blocked.await;
+        });
+        *TUN2SOCKS_TASK.lock() = Some(task);
+
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        let early = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                stop();
+                returned_tx.send(()).unwrap();
+            });
+            let early = returned_rx
+                .recv_timeout(TUN2SOCKS_STOP_TIMEOUT + Duration::from_millis(350))
+                .is_ok();
+            release.send(()).unwrap();
+            if !early {
+                returned_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            early
+        });
+        eprintln!("fd owner returned while teardown was blocked past deadline={early}");
+        assert!(!early, "deadline detached live session");
+    }
+
+    #[test]
+    fn active_session_is_published_under_the_join_lock() {
+        use std::os::fd::AsRawFd;
+        let _serial = SERIAL.lock();
+        let (tun, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let fd = tun.as_raw_fd();
+        let publication = TUN2SOCKS_TASK.lock();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let active_before_publication = std::thread::scope(|scope| {
+            let starter = scope.spawn(|| {
+                entered_tx.send(()).unwrap();
+                start(fd, 0).unwrap();
+            });
+            entered_rx.recv().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !TUN2SOCKS_ACTIVE.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let active = TUN2SOCKS_ACTIVE.load(Ordering::SeqCst);
+            drop(publication);
+            starter.join().unwrap();
+            active
+        });
+        stop();
+        eprintln!("active before the join slot was available={active_before_publication}");
+        assert!(!active_before_publication, "start raced handle publication");
+    }
+
     struct ReplyConn {
         packets: Mutex<std::collections::VecDeque<Vec<u8>>>,
         reject_small_buffer: bool,
@@ -1078,23 +1179,26 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut reply = [0u8; 1500];
-        let n = if ready == 1 {
-            unsafe { libc::read(peer, reply.as_mut_ptr() as *mut c_void, reply.len()) }
-        } else {
-            0
+        let answer_len = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || unsafe { libc::poll(&mut pfd, 1, remaining.as_millis() as i32) } != 1
+            {
+                break None;
+            }
+            let n = unsafe { libc::read(peer, reply.as_mut_ptr().cast(), reply.len()) };
+            // A newly started lwIP interface may also emit IPv6 control frames.
+            if n > 28 && reply[0] == 0x45 && reply[9] == 17 && reply[20..24] == [0, 53, 0x9c, 0x41]
+            {
+                break Some(n as usize);
+            }
         };
 
         stop_and_close(fds);
         *crate::DNS_RESOLVER.write() = None;
-        assert!(n > 28, "no answer to the TXT query");
-        let reply = &reply[..n as usize];
-        assert_eq!(
-            &reply[20..24],
-            &[0, 53, 0x9c, 0x41],
-            "not from :53 to :40001"
-        );
+        let reply = &reply[..answer_len.expect("no answer to the TXT query")];
         assert!(
             from_the_profile_nameserver(&reply[28..]),
             "the answer did not come from the profile's nameserver"
