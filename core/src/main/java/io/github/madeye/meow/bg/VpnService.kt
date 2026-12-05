@@ -243,6 +243,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     }
 
     override fun onDestroy() {
+        data.retire()
         super.onDestroy()
         data.binder.close()
     }

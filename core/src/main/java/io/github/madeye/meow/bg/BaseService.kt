@@ -44,6 +44,9 @@ object BaseService {
 
     interface ExpectedException
 
+    // The native engine and TUN are process-wide. All ownership changes run on Main.
+    private var engineOwner: Data? = null
+
     class Data internal constructor(private val service: Interface) {
         @Volatile var state = State.Stopped
             set(value) {
@@ -52,7 +55,9 @@ object BaseService {
             }
         @Volatile var meowInstance: MeowInstance? = null
         var notification: ServiceNotification? = null
-        var closeReceiverRegistered = false
+        var closeReceiver: android.content.BroadcastReceiver? = null
+        var retired = false
+            private set
         val binder = Binder(this)
         var connectingJob: Job? = null
 
@@ -63,14 +68,34 @@ object BaseService {
          */
         var reloadPending = false
 
-        val closeReceiver = object : android.content.BroadcastReceiver() {
+        fun newCloseReceiver() = object : android.content.BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                if (this !== closeReceiver || retired) return
                 when (intent?.action) {
                     Intent.ACTION_SHUTDOWN -> {}
                     Action.RELOAD -> service.reloadIfChanged()
                     else -> service.stopRunner()
                 }
             }
+        }
+
+        fun unregisterCloseReceiver() {
+            val receiver = closeReceiver ?: return
+            closeReceiver = null
+            (service as Context).unregisterReceiver(receiver)
+        }
+
+        fun claimEngine(): Boolean {
+            if (retired || (engineOwner != null && engineOwner !== this)) return false
+            engineOwner = this
+            return true
+        }
+
+        fun retire() {
+            retired = true
+            unregisterCloseReceiver()
+            connectingJob?.cancel()
+            if (engineOwner === this) service.stopRunner()
         }
 
         fun changeState(s: State, msg: String? = null) {
@@ -268,19 +293,17 @@ object BaseService {
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
-            if (data.state == State.Stopping) return
-            data.changeState(State.Stopping)
-            if (restart) data.notification?.showConnecting()
             GlobalScope.launch(Dispatchers.Main.immediate) {
+                val data = data
+                if (data.state == State.Stopping) return@launch
+                if (engineOwner !== data && (data.retired || engineOwner != null)) return@launch
+                data.changeState(State.Stopping)
+                if (restart) data.notification?.showConnecting()
                 data.connectingJob?.cancelAndJoin()
                 this@Interface as Service
                 coroutineScope {
                     killProcesses(this)
-                    val data = data
-                    if (data.closeReceiverRegistered) {
-                        unregisterReceiver(data.closeReceiver)
-                        data.closeReceiverRegistered = false
-                    }
+                    data.unregisterCloseReceiver()
                 }
                 // A restart keeps the notification, and so the foreground:
                 // dropping it would flash it away and leave the next start to
@@ -290,12 +313,15 @@ object BaseService {
                 // arriving meanwhile is answered with this notification (see
                 // onStartCommand) and then ignored, so it must still be
                 // removed. Nothing suspends from here to Stopped.
-                if (!restart) {
+                if (!restart || data.retired) {
                     data.notification?.destroy()
                     data.notification = null
                 }
+                if (engineOwner === data) engineOwner = null
                 data.changeState(State.Stopped, msg)
-                if (restart) startRunner() else stopSelf()
+                if (!data.retired) {
+                    if (restart) startRunner() else stopSelf()
+                }
             }
         }
 
@@ -320,7 +346,7 @@ object BaseService {
             // START_NOT_STICKY while the UI is still bound. Connecting on it
             // would turn a VPN the user just stopped back on whenever the stop
             // is what killed :vpn, so it only takes the notification down.
-            if (intent == null) {
+            if (intent == null || !data.claimEngine()) {
                 notification.destroy()
                 data.notification = null
                 (this as Service).stopSelf(startId)
@@ -337,13 +363,14 @@ object BaseService {
 
             data.meowInstance = MeowInstance(profile)
 
-            if (!data.closeReceiverRegistered) {
-                ContextCompat.registerReceiver(this, data.closeReceiver, IntentFilter().apply {
+            if (data.closeReceiver == null) {
+                val receiver = data.newCloseReceiver()
+                ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
                     addAction(Action.RELOAD)
                     addAction(Intent.ACTION_SHUTDOWN)
                     addAction(Action.CLOSE)
                 }, ContextCompat.RECEIVER_NOT_EXPORTED)
-                data.closeReceiverRegistered = true
+                data.closeReceiver = receiver
             }
 
             data.changeState(State.Connecting)
