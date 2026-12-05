@@ -377,4 +377,9 @@
     <string name="proxy_servers_no_matches">没有匹配的代理服务器。</string>
     <string name="proxy_servers_node_count">%1$d 个节点</string>
     <string name="proxy_edit_discard_changes">放弃未保存的更改？</string>
+    <string name="proxy_groups_loading">正在加载代理组…</string>
+    <string name="proxy_groups_load_failed">无法加载代理组。</string>
+    <string name="proxy_groups_stale">刷新失败，正在显示上次加载的代理组。</string>
+    <string name="proxy_groups_selection_failed">无法确认节点选择。</string>
+    <string name="proxy_groups_waiting_profile">正在等待所选配置生效。</string>
 </resources>

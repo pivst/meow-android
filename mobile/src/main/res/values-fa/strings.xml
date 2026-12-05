@@ -395,4 +395,9 @@
     <string name="proxy_servers_no_matches">سرور پروکسی مطابقی پیدا نشد.</string>
     <string name="proxy_servers_node_count">%1$d گره</string>
     <string name="proxy_edit_discard_changes">تغییرات ذخیره‌نشده کنار گذاشته شود؟</string>
+    <string name="proxy_groups_loading">در حال بارگیری گروه‌های پروکسی…</string>
+    <string name="proxy_groups_load_failed">گروه‌های پروکسی بارگیری نشدند.</string>
+    <string name="proxy_groups_stale">تازه‌سازی ناموفق بود. آخرین گروه‌های بارگیری‌شده نمایش داده می‌شوند.</string>
+    <string name="proxy_groups_selection_failed">تأیید انتخاب ممکن نبود.</string>
+    <string name="proxy_groups_waiting_profile">در انتظار فعال شدن نمایهٔ انتخاب‌شده.</string>
 </resources>

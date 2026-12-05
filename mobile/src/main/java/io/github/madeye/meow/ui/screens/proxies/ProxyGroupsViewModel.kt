@@ -13,12 +13,16 @@ import io.github.madeye.meow.repo.ProfileRepository
 import io.github.madeye.meow.ui.screens.home.RouteChanges
 import io.github.madeye.meow.ui.screens.providers.proxyDialersFromYaml
 import io.github.madeye.meow.vpn.VpnStateRepository
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -54,6 +58,11 @@ data class ProxyGroupsUiState(
     val hasProfile: Boolean = false,
     val groups: List<ProxyGroupUi> = emptyList(),
     val expandedGroup: String? = null,
+    val waitingForProfile: Boolean = false,
+    val loading: Boolean = false,
+    val loadFailed: Boolean = false,
+    val selectionFailed: Boolean = false,
+    val pendingGroups: Set<String> = emptySet(),
 )
 
 /**
@@ -61,16 +70,56 @@ data class ProxyGroupsUiState(
  * tests. Groups only exist while the engine is up, so everything here is read
  * from `/proxies` rather than from the profile.
  */
-class ProxyGroupsViewModel(
-    private val vpn: VpnStateRepository,
-    private val profiles: ProfileRepository,
+class ProxyGroupsViewModel internal constructor(
+    private val vpnState: StateFlow<BaseService.State>,
+    private val selectedProfile: Flow<Long?>,
+    private val runningProfile: StateFlow<Long?>,
+    private val refreshVpn: () -> Unit,
+    private val getSelectedId: suspend () -> Long?,
+    private val saveSelection: suspend (Long, String) -> Unit,
+    private val selectionConfirmed: (String) -> Unit,
     private val api: MeowApi,
-    private val analytics: Analytics,
-    private val routeChanges: RouteChanges,
+    private val profileDialers: suspend (Long) -> Map<String, String>,
 ) : ViewModel() {
+    constructor(
+        vpn: VpnStateRepository,
+        profiles: ProfileRepository,
+        api: MeowApi,
+        analytics: Analytics,
+        routeChanges: RouteChanges,
+    ) : this(
+        vpn.state,
+        profiles.observeSelected().map { it?.id },
+        vpn.runningProfileId,
+        vpn::refresh,
+        { profiles.getSelected()?.id },
+        profiles::saveSelectedProxy,
+        { node ->
+            routeChanges.notifyChanged()
+            analytics.proxyNodeSelect(node)
+        },
+        api,
+        { id ->
+            profiles.getById(id)?.yamlContent?.let(::proxyDialersFromYaml).orEmpty()
+        },
+    )
 
     private val groups = MutableStateFlow<List<ProxyGroupUi>>(emptyList())
     private val expanded = MutableStateFlow<String?>(null)
+
+    private data class Feedback(
+        val waitingForProfile: Boolean = false,
+        val loading: Boolean = false,
+        val loadFailed: Boolean = false,
+        val selectionFailed: Boolean = false,
+        val pendingGroups: Set<String> = emptySet(),
+    )
+
+    private val feedback = MutableStateFlow(Feedback())
+    private var generation = 0L
+    private var profileId: Long? = null
+    private var loadJob: Job? = null
+    private val selectionJobs = HashMap<String, Job>()
 
     /** Running latency tests by group, laid over [groups] until each ends. */
     private val groupTests = MutableStateFlow<Map<String, GroupTestProgress>>(emptyMap())
@@ -80,28 +129,56 @@ class ProxyGroupsViewModel(
     private val delayTester = GroupDelayTester(api)
 
     val uiState: StateFlow<ProxyGroupsUiState> = combine(
-        vpn.state,
-        profiles.observeSelected().map { it != null },
+        vpnState,
+        selectedProfile.map { it != null },
         combine(groups, groupTests) { list, tests -> list.withTests(tests) },
         expanded,
-    ) { state, hasProfile, groupList, expandedGroup ->
+        feedback,
+    ) { state, hasProfile, groupList, expandedGroup, status ->
         ProxyGroupsUiState(
             state = state,
             hasProfile = hasProfile,
             groups = groupList,
             expandedGroup = expandedGroup,
+            waitingForProfile = status.waitingForProfile,
+            loading = status.loading,
+            loadFailed = status.loadFailed,
+            selectionFailed = status.selectionFailed,
+            pendingGroups = status.pendingGroups,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ProxyGroupsUiState())
 
     init {
-        // They change when the user switches profile, so reload on every
-        // state transition.
         viewModelScope.launch {
-            vpn.state.collect { state ->
-                if (state == BaseService.State.Connected) loadGroups() else groups.value = emptyList()
-            }
+            combine(vpnState, selectedProfile, runningProfile, ::Triple)
+                .distinctUntilChanged()
+                .collect { (state, selected, running) ->
+                    generation++
+                    profileId = selected
+                    loadJob?.cancel()
+                    loadJob = null
+                    selectionJobs.values.toList().forEach { it.cancel() }
+                    selectionJobs.clear()
+                    testJobs.values.toList().forEach { it.cancel() }
+                    testJobs.clear()
+                    groupTests.value = emptyMap()
+                    groups.value = emptyList()
+                    expanded.value = null
+                    feedback.value = Feedback(
+                        waitingForProfile = state == BaseService.State.Connected &&
+                            selected != null && selected != running,
+                    )
+                    loadGroups()
+                }
         }
     }
+
+    private fun activeProfileId(): Long? = profileId?.takeIf {
+        vpnState.value == BaseService.State.Connected && runningProfile.value == it
+    }
+
+    private fun isCurrent(owner: Long, epoch: Long): Boolean =
+        generation == epoch && activeProfileId() == owner
 
     /**
      * Every time the tab shows, not only on app resume: a route-mode switch on
@@ -109,8 +186,8 @@ class ProxyGroupsViewModel(
      * been killed while backgrounded.
      */
     fun onResume() {
-        vpn.refresh()
-        if (vpn.state.value == BaseService.State.Connected) loadGroups()
+        refreshVpn()
+        loadGroups()
     }
 
     fun onToggleExpanded(group: String) {
@@ -118,20 +195,46 @@ class ProxyGroupsViewModel(
     }
 
     fun onSelectNode(group: String, node: String) {
-        viewModelScope.launch {
+        val owner = activeProfileId() ?: return
+        if (group in selectionJobs || groups.value.none { row ->
+                row.name == group && row.nodes.any { it.name == node }
+            }
+        ) return
+
+        val epoch = generation
+        feedback.update { it.copy(selectionFailed = false, pendingGroups = it.pendingGroups + group) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                api.selectProxy(group, node)
-                routeChanges.notifyChanged()
-                analytics.proxyNodeSelect(node)
-                // Persist the pick so it can be replayed on the next connect.
-                profiles.getSelected()?.let { profiles.saveSelectedProxy(it.id, node) }
-                loadGroups()
-            } catch (e: MeowApiException) {
-                // The engine is the source of truth; a failed select simply
-                // leaves the previous node in place on the next refresh.
-                loadGroups()
+                if (getSelectedId() != owner || !isCurrent(owner, epoch)) return@launch
+                try {
+                    api.selectProxy(group, node)
+                    if (!isCurrent(owner, epoch)) return@launch
+                    // Persist the pick against the engine that accepted it.
+                    saveSelection(owner, node)
+                    selectionConfirmed(node)
+                } catch (e: IOException) {
+                    Timber.w(e, "selecting proxy failed")
+                    if (isCurrent(owner, epoch)) feedback.update { it.copy(selectionFailed = true) }
+                }
+                if (!isCurrent(owner, epoch)) return@launch
+                // Another group's write or a refresh can replace this readback.
+                // Wait for the newest fetch before allowing another tap here.
+                var readback = loadGroups()
+                while (readback != null) {
+                    readback.join()
+                    val latest = loadJob
+                    if (!isCurrent(owner, epoch) || latest === readback) break
+                    readback = latest
+                }
+            } finally {
+                if (epoch == generation) {
+                    selectionJobs.remove(group)
+                    feedback.update { it.copy(pendingGroups = it.pendingGroups - group) }
+                }
             }
         }
+        selectionJobs[group] = job
+        job.start()
     }
 
     /**
@@ -140,6 +243,7 @@ class ProxyGroupsViewModel(
      * restarted rather than joined; other groups' tests carry on.
      */
     fun onTestGroup(group: String) {
+        if (activeProfileId() == null) return
         val target = groups.value.firstOrNull { it.name == group } ?: return
         testJobs.remove(group)?.cancel()
         val members = target.nodes.map { it.name }
@@ -157,7 +261,7 @@ class ProxyGroupsViewModel(
                 // The engine kept every result as history (and an url-test
                 // group its new pick); reload before dropping the overlay so
                 // rows don't flash their pre-test values in between.
-                loadGroups().join()
+                loadGroups()?.join()
             } finally {
                 // A superseded run must leave its successor's state alone.
                 if (testJobs[group] === self) {
@@ -170,14 +274,20 @@ class ProxyGroupsViewModel(
         job.start()
     }
 
-    private fun loadGroups(): Job {
-        return viewModelScope.launch {
-            // Read first: the mode decides whether GLOBAL is listed.
-            val mode = loadRouteMode()
-            val dialers = loadDialers()
-            groups.value = try {
+    private fun loadGroups(): Job? {
+        val owner = activeProfileId() ?: return null
+        val epoch = generation
+        loadJob?.cancel()
+        feedback.update { it.copy(loading = true) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (getSelectedId() != owner || !isCurrent(owner, epoch)) return@launch
+                // Read first: the mode decides whether GLOBAL is listed.
+                val mode = loadRouteMode()
+                val dialers = loadDialers(owner)
+                if (!isCurrent(owner, epoch)) return@launch
                 val result = api.proxies()
-                result.visibleGroups(mode).map { group ->
+                val loaded = result.visibleGroups(mode).map { group ->
                     ProxyGroupUi(
                         name = group.name,
                         type = group.type,
@@ -198,17 +308,26 @@ class ProxyGroupsViewModel(
                         }.sortedForGroup(group.type),
                     )
                 }
-            } catch (e: MeowApiException) {
-                // An empty group list and a failed fetch look identical on
-                // screen, so the reason has to reach logcat or it is invisible.
+                if (isCurrent(owner, epoch)) {
+                    groups.value = loaded
+                    feedback.update { it.copy(loadFailed = false) }
+                }
+            } catch (e: IOException) {
                 Timber.w(e, "loading proxy groups failed")
-                emptyList()
+                if (isCurrent(owner, epoch)) feedback.update { it.copy(loadFailed = true) }
+            } finally {
+                if (loadJob === coroutineContext.job) feedback.update { it.copy(loading = false) }
             }
         }
+        loadJob = job
+        job.start()
+        return job
     }
 
-    private suspend fun loadDialers(): Map<String, String> = try {
-        profiles.getSelected()?.yamlContent?.let(::proxyDialersFromYaml).orEmpty()
+    private suspend fun loadDialers(owner: Long): Map<String, String> = try {
+        profileDialers(owner)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.w(e, "loading proxy dialers failed")
         emptyMap()

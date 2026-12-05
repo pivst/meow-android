@@ -377,4 +377,9 @@
     <string name="proxy_servers_no_matches">Không có máy chủ proxy phù hợp.</string>
     <string name="proxy_servers_node_count">%1$d nút</string>
     <string name="proxy_edit_discard_changes">Bỏ thay đổi chưa lưu?</string>
+    <string name="proxy_groups_loading">Đang tải các nhóm proxy…</string>
+    <string name="proxy_groups_load_failed">Không thể tải các nhóm proxy.</string>
+    <string name="proxy_groups_stale">Không thể làm mới. Đang hiển thị các nhóm đã tải lần trước.</string>
+    <string name="proxy_groups_selection_failed">Không thể xác nhận lựa chọn.</string>
+    <string name="proxy_groups_waiting_profile">Đang chờ hồ sơ đã chọn hoạt động.</string>
 </resources>

@@ -382,4 +382,9 @@
     <string name="proxy_servers_no_matches">ကိုက်ညီသော ပရောက်စီဆာဗာ မရှိပါ။</string>
     <string name="proxy_servers_node_count">Node %1$d ခု</string>
     <string name="proxy_edit_discard_changes">မသိမ်းရသေးသော ပြောင်းလဲမှုများကို ပယ်ဖျက်မလား?</string>
+    <string name="proxy_groups_loading">ပရောက်စီအုပ်စုများကို ဖွင့်နေသည်…</string>
+    <string name="proxy_groups_load_failed">ပရောက်စီအုပ်စုများကို ဖွင့်၍မရပါ။</string>
+    <string name="proxy_groups_stale">ပြန်တင်၍မရပါ။ နောက်ဆုံးဖွင့်ခဲ့သော အုပ်စုများကို ပြသထားသည်။</string>
+    <string name="proxy_groups_selection_failed">ရွေးချယ်မှုကို အတည်မပြုနိုင်ပါ။</string>
+    <string name="proxy_groups_waiting_profile">ရွေးထားသော ပရိုဖိုင် အသက်ဝင်ရန် စောင့်နေသည်။</string>
 </resources>

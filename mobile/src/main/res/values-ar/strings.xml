@@ -439,4 +439,9 @@
     <string name="proxy_servers_no_matches">لا توجد خوادم وكيلة مطابقة.</string>
     <string name="proxy_servers_node_count">%1$d عقد</string>
     <string name="proxy_edit_discard_changes">هل تريد تجاهل التغييرات غير المحفوظة؟</string>
+    <string name="proxy_groups_loading">جارٍ تحميل مجموعات الوكلاء…</string>
+    <string name="proxy_groups_load_failed">تعذّر تحميل مجموعات الوكلاء.</string>
+    <string name="proxy_groups_stale">تعذّر التحديث. تُعرض آخر مجموعات تم تحميلها.</string>
+    <string name="proxy_groups_selection_failed">تعذّر تأكيد الاختيار.</string>
+    <string name="proxy_groups_waiting_profile">بانتظار تفعيل الملف الشخصي المحدد.</string>
 </resources>

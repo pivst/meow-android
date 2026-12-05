@@ -407,4 +407,9 @@
     <string name="proxy_servers_no_matches">Подходящие прокси-серверы не найдены.</string>
     <string name="proxy_servers_node_count">Узлов: %1$d</string>
     <string name="proxy_edit_discard_changes">Отменить несохранённые изменения?</string>
+    <string name="proxy_groups_loading">Загрузка групп прокси…</string>
+    <string name="proxy_groups_load_failed">Не удалось загрузить группы прокси.</string>
+    <string name="proxy_groups_stale">Не удалось обновить список. Показаны последние загруженные группы.</string>
+    <string name="proxy_groups_selection_failed">Не удалось подтвердить выбор.</string>
+    <string name="proxy_groups_waiting_profile">Ожидание активации выбранного профиля.</string>
 </resources>
