@@ -159,6 +159,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(256);
     let (egress_tx, mut egress_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
+    let tcp_dns_budget = Arc::new(Semaphore::new(64));
     let flow_tasks: FlowTasks = Arc::new(Mutex::new(Vec::new()));
 
     let egress_tx_lwip = egress_tx.clone();
@@ -197,12 +198,9 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 accepted = tcp_listener.next() => {
                     match accepted {
                         Some((stream, local_addr, remote_addr)) => {
-                            if remote_addr.port() == 53 {
-                                drop(stream);
-                                continue;
-                            }
+                            let dns_budget = Arc::clone(&tcp_dns_budget);
                             let handle = tokio::spawn(async move {
-                                dispatch_tcp(stream, local_addr, remote_addr).await;
+                                dispatch_tcp(stream, local_addr, remote_addr, dns_budget).await;
                             });
                             track_flow_task(&flow_tasks_lwip, handle);
                         }
@@ -415,7 +413,12 @@ async fn abort_flow_tasks(flow_tasks: &FlowTasks) {
 // TCP dispatch
 // ---------------------------------------------------------------------------
 
-async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: SocketAddr) {
+async fn dispatch_tcp(
+    stream: lwip::TcpStream,
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+    dns_budget: Arc<Semaphore>,
+) {
     let tunnel = match engine::tunnel() {
         Some(t) => t,
         None => {
@@ -426,6 +429,19 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
             return;
         }
     };
+
+    if dst_addr.port() == 53 {
+        if let Err(err) = meow_dns::server::serve_tcp_stream(
+            NetstackConn(stream),
+            tunnel.resolver_slot(),
+            dns_budget,
+        )
+        .await
+        {
+            trace!("tun2socks: TCP DNS ended: {err}");
+        }
+        return;
+    }
 
     tracing::debug!("tun2socks: dispatch {} -> {}", src_addr, dst_addr);
 
@@ -831,6 +847,114 @@ mod tests {
     use super::*;
     use crate::test_support::{dns_query, from_the_profile_nameserver, txt_nameserver, SERIAL};
     use std::time::Instant;
+
+    #[test]
+    fn dns_over_tcp_returns_a_framed_answer() {
+        use std::os::fd::AsRawFd;
+        let _serial = SERIAL.lock();
+        let directory = std::env::temp_dir().join(format!("meow-tcp-dns-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.yaml");
+        let nameserver = crate::get_runtime().block_on(txt_nameserver());
+        std::fs::write(
+            &path,
+            format!("dns:\n  nameserver: [\"udp://{nameserver}\"]\nrules: [MATCH,DIRECT]\n"),
+        )
+        .unwrap();
+        let old_home = crate::HOME_DIR
+            .lock()
+            .replace(directory.to_string_lossy().into_owned());
+        assert_eq!(
+            crate::start_engine(None, None, None, engine::DnsUpstreams::Profile),
+            0
+        );
+        let (tun, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        start(tun.as_raw_fd(), 0).unwrap();
+
+        let src_port = 41688u16;
+        let frame = |seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+            let mut packet = tcp_syn();
+            packet[20..22].copy_from_slice(&src_port.to_be_bytes());
+            packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+            packet[24..28].copy_from_slice(&seq.to_be_bytes());
+            packet[28..32].copy_from_slice(&ack.to_be_bytes());
+            packet[33] = flags;
+            packet[10..12].fill(0);
+            packet[36..38].fill(0);
+            packet.extend_from_slice(payload);
+            let len = packet.len() as u16;
+            packet[2..4].copy_from_slice(&len.to_be_bytes());
+            let sum = ipv4_header_checksum(&packet[..20]);
+            packet[10..12].copy_from_slice(&sum.to_be_bytes());
+            let mut pseudo = packet[12..20].to_vec();
+            pseudo.extend_from_slice(&[0, 6]);
+            pseudo.extend_from_slice(&(len - 20).to_be_bytes());
+            pseudo.extend_from_slice(&packet[20..]);
+            if !pseudo.len().is_multiple_of(2) {
+                pseudo.push(0);
+            }
+            packet[36..38].copy_from_slice(&ipv4_header_checksum(&pseudo).to_be_bytes());
+            packet
+        };
+        peer.send(&frame(1, 0, 2, &[])).unwrap();
+        let mut buf = [0; 1500];
+        let mut receive = || {
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                let n = peer.recv(&mut buf).ok()?;
+                if n >= 40
+                    && buf[0] == 0x45
+                    && buf[9] == 6
+                    && buf[20..22] == 53u16.to_be_bytes()
+                    && buf[22..24] == src_port.to_be_bytes()
+                {
+                    return Some(buf[..n].to_vec());
+                }
+            }
+            None
+        };
+        let syn_ack = receive().expect("DNS TCP SYN-ACK");
+        assert_eq!(syn_ack[33] & 0x12, 0x12);
+        let ack = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap()).wrapping_add(1);
+        let query = dns_query("meow-test.invalid", 16);
+        let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&query);
+        peer.send(&frame(2, ack, 0x10, &[])).unwrap();
+        peer.send(&frame(2, ack, 0x18, &framed)).unwrap();
+
+        let mut answer = Vec::new();
+        let mut reset = false;
+        while let Some(packet) = receive() {
+            if packet[33] & 4 != 0 {
+                reset = true;
+                break;
+            }
+            let start = 20 + usize::from(packet[32] >> 4) * 4;
+            answer.extend_from_slice(&packet[start..]);
+            if answer.len() >= 2
+                && answer.len() >= 2 + usize::from(u16::from_be_bytes([answer[0], answer[1]]))
+            {
+                break;
+            }
+        }
+        stop();
+        crate::stop_engine();
+        *crate::HOME_DIR.lock() = old_home;
+        std::fs::remove_dir_all(directory).unwrap();
+        eprintln!(
+            "TCP RST={reset}, length-prefixed DNS response bytes={}",
+            answer.len()
+        );
+        assert!(answer.len() >= 14);
+        assert_eq!(
+            answer.len() - 2,
+            usize::from(u16::from_be_bytes([answer[0], answer[1]]))
+        );
+        assert_eq!(&answer[2..4], &query[..2]);
+        assert!(from_the_profile_nameserver(&answer[2..]));
+    }
 
     struct ReplyConn {
         packets: Mutex<std::collections::VecDeque<Vec<u8>>>,
