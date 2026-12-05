@@ -293,6 +293,18 @@ pub async fn load_stripped_config(
     }
 }
 
+/// Validate in memory with the running engine's provider cache directory.
+pub async fn validate_config(original: &str, home: Option<&Path>) -> Result<Loaded<Config>> {
+    // Boxed for the same reason as in `load_stripped_config`.
+    load_with_dns_fallback(original, |stripped| {
+        Box::pin(async move {
+            let raw = meow_config::parse_raw_yaml(&stripped)?;
+            meow_config::build_config(raw, home).await
+        })
+    })
+    .await
+}
+
 /// The file [`load_stripped_config`] hands to `load_config`. A rebuild
 /// passes it on too: it picks the provider cache dir, and with it the
 /// fake-IP store file.
@@ -544,5 +556,88 @@ rules:
         .await;
         assert_eq!(loaded.unwrap_err().to_string(), "bad proxies");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    const PROFILE: &str = "
+strict: true
+external-controller: :9090
+dns:
+  nameserver: [rcode://refused]
+rule-providers:
+  local:
+    type: file
+    behavior: classical
+    path: ./rules/local.yaml
+rules: ['RULE-SET,local,DIRECT']
+";
+
+    struct TestHome(PathBuf);
+
+    impl TestHome {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("meow-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn relative_rule_provider_validates_from_engine_home() {
+        let home = TestHome::new("import-relative");
+        std::fs::create_dir(home.0.join("rules")).unwrap();
+        std::fs::write(
+            home.0.join("rules/local.yaml"),
+            "payload:\n  - DOMAIN,example.test\n",
+        )
+        .unwrap();
+        let path = home.0.join("config.yaml");
+        std::fs::write(&path, PROFILE).unwrap();
+
+        let startup = load_stripped_config(path.to_str().unwrap(), DnsUpstreams::Profile)
+            .await
+            .expect("the engine starts with the relative provider");
+        assert_eq!(startup.config.rule_providers["local"].rule_count(), 1);
+
+        // Validate another profile while the engine home holds the current one.
+        let imported = PROFILE.replace("DIRECT", "REJECT");
+        let validation = validate_config(&imported, Some(&home.0)).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE);
+        assert!(!sibling_stripped_path(path.to_str().unwrap()).exists());
+        let validated = validation.expect("the same provider should work on import");
+        assert_eq!(validated.config.rule_providers["local"].rule_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_relative_rule_provider_matches_startup() {
+        let home = TestHome::new("import-missing");
+        let path = home.0.join("config.yaml");
+        std::fs::write(&path, PROFILE).unwrap();
+        let startup = load_stripped_config(path.to_str().unwrap(), DnsUpstreams::Profile)
+            .await
+            .expect("an unavailable provider starts as a known-empty set");
+        assert_eq!(startup.config.rule_providers["local"].rule_count(), 0);
+        let validated = validate_config(PROFILE, Some(&home.0))
+            .await
+            .expect("validation should match startup with an unavailable provider");
+        assert_eq!(validated.config.rule_providers["local"].rule_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_rule_still_fails_validation() {
+        let home = TestHome::new("import-invalid");
+        let invalid = "strict: true\nrules: ['NO-SUCH-RULE,example.test,DIRECT']\n";
+        assert!(validate_config(invalid, Some(&home.0)).await.is_err());
+        assert!(!home.0.join("config.yaml").exists());
     }
 }
