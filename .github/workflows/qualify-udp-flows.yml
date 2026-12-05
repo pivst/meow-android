@@ -1,0 +1,38 @@
+name: Qualify UDP flow dispatch
+on:
+  push:
+    branches: [codex/qualify-udp-flows-20261205]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a0958f24c72ae29258cdad434c5e6967eead6df5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/src/main/rust/meow-android-ffi/target
+          key: udp-flows-linux-${{ runner.os }}-${{ hashFiles('core/src/main/rust/**/Cargo.lock') }}
+      - name: Verify source
+        run: test "$(git rev-parse HEAD)" = a0958f24c72ae29258cdad434c5e6967eead6df5
+      - name: Format
+        working-directory: core/src/main/rust/meow-android-ffi
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: core/src/main/rust/meow-android-ffi
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Full FFI tests
+        working-directory: core/src/main/rust/meow-android-ffi
+        run: cargo test --lib --locked
+      - name: UDP regressions, repeated
+        working-directory: core/src/main/rust/meow-android-ffi
+        run: for i in $(seq 1 10); do cargo test --lib --locked -- --test-threads=1 udp_ || exit 1; done
