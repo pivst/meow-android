@@ -349,12 +349,12 @@ object BaseService {
             data.changeState(State.Connecting)
             data.connectingJob = GlobalScope.launch(Dispatchers.Main.immediate) {
                 try {
-                    preInit()
-                    startProcesses()
-                    data.changeState(State.Connected)
-                    if (data.reloadPending) {
-                        data.reloadPending = false
-                        reloadIfChanged()
+                    runConnectionStart(::preInit, ::startProcesses) {
+                        data.changeState(State.Connected)
+                        if (data.reloadPending) {
+                            data.reloadPending = false
+                            reloadIfChanged()
+                        }
                     }
                 } catch (_: CancellationException) {
                 } catch (exc: Throwable) {
@@ -367,4 +367,16 @@ object BaseService {
             return Service.START_NOT_STICKY
         }
     }
+}
+
+internal suspend fun runConnectionStart(
+    preInit: suspend () -> Unit,
+    startProcesses: suspend () -> Unit,
+    connected: () -> Unit
+) {
+    preInit()
+    currentCoroutineContext().ensureActive()
+    startProcesses()
+    currentCoroutineContext().ensureActive()
+    connected()
 }
