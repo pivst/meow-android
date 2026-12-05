@@ -39,6 +39,9 @@ android {
 
     defaultConfig {
         applicationId = "io.github.madeye.meow"
+        // Dependency AARs also ship JNI libraries. Package only the ABI
+        // with a Rust engine when building with TARGET_ABI.
+        rustTargetAbi?.let { ndk.abiFilters += rustAndroidAbis.getValue(it) }
     }
 
     // Only the locales the app translates. Without this, AndroidX drags in ~70

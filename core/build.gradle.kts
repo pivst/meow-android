@@ -17,8 +17,7 @@ plugins {
 
 setupCore()
 
-val allAbis = mapOf("arm" to "armeabi-v7a", "arm64" to "arm64-v8a", "x86" to "x86", "x86_64" to "x86_64")
-val targetAbi = findProperty("TARGET_ABI")?.toString()
+val targetAbi = rustTargetAbi
 
 // GeoX databases bundled as APK assets. Seeded into the engine home dir
 // by MeowInstance.copyGeoxAssets() on each start so the engine never
@@ -102,7 +101,7 @@ extensions.getByType(LibraryAndroidComponentsExtension::class.java).onVariants {
 cargo {
     module = "src/main/rust/meow-android-ffi"
     libname = "meow_android_ffi"
-    targets = if (targetAbi != null) listOf(targetAbi) else listOf("arm", "arm64", "x86", "x86_64")
+    targets = if (targetAbi != null) listOf(targetAbi) else rustAndroidAbis.keys.toList()
     profile = findProperty("CARGO_PROFILE")?.toString() ?: currentFlavor
     exec = { spec, toolchain ->
         run {

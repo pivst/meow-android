@@ -10,6 +10,17 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
 private val Project.android get() = extensions.getByName<BaseExtension>("android")
 private val BaseExtension.lint get() = (this as CommonExtension<*, *, *, *, *, *>).lint
 
+val rustAndroidAbis = mapOf(
+    "arm" to "armeabi-v7a",
+    "arm64" to "arm64-v8a",
+    "x86" to "x86",
+    "x86_64" to "x86_64",
+)
+
+val Project.rustTargetAbi: String? get() = findProperty("TARGET_ABI")?.toString()?.also {
+    require(it in rustAndroidAbis) { "Unsupported TARGET_ABI: $it" }
+}
+
 val Project.currentFlavor get() = gradle.startParameter.taskNames.let { tasks ->
     when {
         tasks.any { it.contains("Release", ignoreCase = true) } -> "release"
