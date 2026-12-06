@@ -1,7 +1,7 @@
 package io.github.madeye.meow.net
 
 /** Tracks physical candidates without mistaking a VPN for its own upstream. */
-internal class PhysicalNetworkSelection<T> {
+internal class PhysicalNetworkSelection<T>(private val priority: (T) -> Int = { 0 }) {
     data class Change<T>(val network: T?)
 
     private val available = linkedSetOf<T>()
@@ -22,24 +22,30 @@ internal class PhysicalNetworkSelection<T> {
     @Synchronized
     fun capabilitiesChanged(network: T, physicalDefault: T?): Change<T>? {
         if (network !in available) return null
-        return select(physicalDefault?.takeIf { it in available } ?: selected)
+        return select(preferred(physicalDefault))
     }
 
     @Synchronized
     fun available(network: T, physicalDefault: T?): Change<T>? {
         available.add(network)
-        return select(when {
-            physicalDefault != null && physicalDefault in available -> physicalDefault
-            selected != null -> selected
-            else -> network
-        })
+        return select(preferred(physicalDefault))
     }
 
     @Synchronized
     fun lost(network: T, physicalDefault: T?): Change<T>? {
         available.remove(network)
         if (selected != network) return null
-        return select(physicalDefault?.takeIf { it in available } ?: available.firstOrNull())
+        return select(preferred(physicalDefault))
+    }
+
+    private fun preferred(physicalDefault: T?): T? {
+        if (physicalDefault != null && physicalDefault in available) return physicalDefault
+        // The VPN hides the default. Keep the current network when priorities tie.
+        var best = selected?.takeIf { it in available }
+        for (candidate in available) {
+            if (best == null || priority(candidate) > priority(best)) best = candidate
+        }
+        return best
     }
 
     private fun select(network: T?): Change<T>? {

@@ -47,6 +47,21 @@ class PhysicalNetworkSelectionTest {
         assertEquals("cellular", state.bestAvailable("cellular")?.network)
     }
 
+    @Test fun validatedWifiTakesOverFromCellularBehindVpn() {
+        val priority = mutableMapOf("cellular" to 1, "wifi" to 0)
+        val state = PhysicalNetworkSelection(priority::getValue)
+        assertEquals("cellular", state.available("cellular", null)?.network)
+        assertNull(state.available("wifi", null))
+        priority["wifi"] = 2 // Wi-Fi gains validation while cellular remains available.
+        assertEquals("wifi", state.capabilitiesChanged("wifi", null)?.network)
+        assertNull(state.capabilitiesChanged("cellular", null))
+        priority["wifi"] = 0
+        assertEquals("cellular", state.capabilitiesChanged("wifi", null)?.network)
+        priority["wifi"] = 2
+        assertNull(state.capabilitiesChanged("wifi", "cellular"))
+        assertEquals("wifi", state.lost("cellular", null)?.network)
+    }
+
     @Test fun legacyCapabilitiesRecheckPhysicalDefaultWithoutDuplicateReset() {
         val state = PhysicalNetworkSelection<String>()
         assertEquals("cellular", state.available("cellular", null)?.network)

@@ -30,7 +30,7 @@ internal class DefaultNetwork(
     private var selected: Network? = null
     private var current: Network? = null
     private var includeLocation = false
-    private var selection = PhysicalNetworkSelection<Network>()
+    private var selection = PhysicalNetworkSelection(::legacyPriority)
     private val capabilities = mutableMapOf<Network, NetworkCapabilities>()
     private val generations = NetworkCallbackGeneration()
 
@@ -39,15 +39,25 @@ internal class DefaultNetwork(
         connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
     }
 
+    private fun legacyPriority(network: Network): Int {
+        val caps = capabilities[network] ?: return 0
+        return when {
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 0
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
+            else -> 1
+        }
+    }
+
     @Synchronized private fun available(epoch: Long, network: Network) {
         if (!generations.accepts(epoch)) return
-        val change = if (bestMatching) selection.bestAvailable(network)
-            else selection.available(network, physicalDefault())
-        if (change != null && bestMatching) capabilities.clear()
         // API 24–25 do not guarantee an initial capability callback.
         if (Build.VERSION.SDK_INT < 26 && network !in capabilities) {
             connectivity.getNetworkCapabilities(network)?.let { capabilities[network] = it }
         }
+        val change = if (bestMatching) selection.bestAvailable(network)
+            else selection.available(network, physicalDefault())
+        if (change != null && bestMatching) capabilities.clear()
         if (change == null) return
         selected = change.network
         if (selected in capabilities || Build.VERSION.SDK_INT < 26) publish()
@@ -156,7 +166,7 @@ internal class DefaultNetwork(
         generations.stop()
         val old = callback
         callback = null
-        selection = PhysicalNetworkSelection()
+        selection = PhysicalNetworkSelection(::legacyPriority)
         selected = null
         capabilities.clear()
         if (old != null) {
