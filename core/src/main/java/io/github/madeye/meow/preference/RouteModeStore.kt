@@ -28,7 +28,11 @@ class RouteModeStore(private val file: File) {
             null
         }
 
-    fun save(mode: RouteMode) {
+    fun save(mode: RouteMode?) {
+        if (mode == null) {
+            if (!file.delete() && file.exists()) throw IOException("cannot remove $file")
+            return
+        }
         val tmp = File(file.path + ".tmp")
         try {
             tmp.writeText(mode.wire)

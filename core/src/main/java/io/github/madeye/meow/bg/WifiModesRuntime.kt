@@ -128,7 +128,8 @@ internal class WifiModesRuntime(
         submit(WifiModeCommand.Result.Failed) {
             reconcile()
             val result = try {
-                controller.execute(command, defaultMode())
+                val saved = RouteModeStore.default.load()
+                controller.execute(command, saved, defaultMode(saved))
             } catch (_: IOException) {
                 WifiModeCommand.Result.Failed
             }
@@ -144,8 +145,8 @@ internal class WifiModesRuntime(
         queue.close()
     }
 
-    private fun defaultMode(): RouteMode = RouteModeStore.default.load() ?: session?.profileMode
-        ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
+    private fun defaultMode(saved: RouteMode? = RouteModeStore.default.load()): RouteMode =
+        saved ?: session?.profileMode ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
 
     private fun reconcile(): WifiModeState {
         // Read atomically published config afresh for startup, callbacks and settings.

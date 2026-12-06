@@ -20,7 +20,12 @@ data class WifiModeState(
     val modeApplied: Boolean = true,
 ) {
     @Serializable
-    data class Suggestion(val mode: RouteMode, val previousDefault: RouteMode)
+    data class Suggestion(
+        val mode: RouteMode,
+        val previousDefault: RouteMode,
+        // A null saved value follows the profile even when the prompt displays a concrete mode.
+        val previousSavedDefault: RouteMode? = previousDefault,
+    )
 
     /** A saved rule stays editable even if automatic switching is off. */
     val remembered: WifiModeRule? get() = config.find(ssid)

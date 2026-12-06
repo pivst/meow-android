@@ -15,7 +15,7 @@ import java.util.UUID
 internal class WifiModeController(
     initialConfig: WifiModeConfig,
     private val saveConfig: (WifiModeConfig) -> Unit,
-    private val saveDefault: (RouteMode) -> Unit,
+    private val saveDefault: (RouteMode?) -> Unit,
 ) {
     var config = initialConfig
         private set
@@ -64,7 +64,7 @@ internal class WifiModeController(
             suggestion = suggestion.takeIf { config.enabled && matched == null },
         )
 
-    fun execute(command: WifiModeCommand, defaultMode: RouteMode): Result {
+    fun execute(command: WifiModeCommand, savedDefault: RouteMode?, defaultMode: RouteMode): Result {
         if (command.visit != null && command.visit != visit) return Result.Stale
         when (command.action) {
             Action.Refresh -> Unit
@@ -85,7 +85,9 @@ internal class WifiModeController(
                     if (config.enabled && identity.name != null && mode != defaultMode) {
                         if (!offered) {
                             offered = true
-                            suggestion = Suggestion(mode, previousDefault = defaultMode)
+                            suggestion = Suggestion(
+                                mode, previousDefault = defaultMode, previousSavedDefault = savedDefault,
+                            )
                         } else {
                             suggestion = suggestion?.copy(mode = mode)
                         }
@@ -109,9 +111,9 @@ internal class WifiModeController(
                 if (!WifiModeRule.validName(ssid)) return Result.InvalidName
                 val previousConfig = config
                 put(rule?.copy(mode = mode.wire) ?: WifiModeRule(ssid, mode.wire))
-                if (pending != null && pending.previousDefault != defaultMode) {
+                if (pending != null && pending.previousSavedDefault != savedDefault) {
                     try {
-                        saveDefault(pending.previousDefault)
+                        saveDefault(pending.previousSavedDefault)
                     } catch (failure: IOException) {
                         // Keep the suggestion retryable if the default file could not be replaced.
                         try {
