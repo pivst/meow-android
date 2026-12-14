@@ -735,6 +735,21 @@ fn stop_engine() {
     }
 }
 
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeTunQueueStats(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let (tcp, udp) = lwip::egress_full_counts();
+    let [budget, flow, reply, socket] = tun2socks::udp_queue_drops();
+    env.new_string(format!(
+        "ip_tcp_full={tcp} ip_udp_full={udp} udp_budget={budget} udp_flow_full={flow} udp_reply_full={reply} udp_would_block={socket}"
+    ))
+    .map(|s| s.into_raw())
+    .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeInstallVpnProtector(
     env: JNIEnv,

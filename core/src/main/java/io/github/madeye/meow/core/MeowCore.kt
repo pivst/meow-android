@@ -36,6 +36,7 @@ object MeowCore {
      * for an explicit `ipv6: false`, as in mihomo. False when it is stopped.
      */
     external fun nativeTunIpv6(): Boolean
+    external fun nativeTunQueueStats(): String?
     external fun nativeStopEngine()
     external fun nativeInstallVpnProtector(vpnService: Any): Boolean
     external fun nativeClearVpnProtector()

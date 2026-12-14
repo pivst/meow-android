@@ -16,6 +16,8 @@ import kotlinx.coroutines.CoroutineScope
 import org.json.JSONArray
 import timber.log.Timber
 import java.io.File
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import android.net.VpnService as BaseVpnService
@@ -79,6 +81,22 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     override fun onBind(intent: Intent) = when (intent.action) {
         SERVICE_INTERFACE -> super<BaseVpnService>.onBind(intent)
         else -> super<BaseService.Interface>.onBind(intent)
+    }
+
+    // Only the running VPN process can inspect its own descriptors on a
+    // production device. Return counts only, without listing any targets.
+    override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>) {
+        if (conn == null) {
+            writer.println("vpn_inactive")
+            return
+        }
+        val open = try {
+            File("/proc/self/fd").list()?.size
+        } catch (_: SecurityException) {
+            null
+        }
+        writer.println("vpn_fds=" + (open ?: "unavailable"))
+        writer.println(MeowCore.nativeTunQueueStats() ?: "vpn_queues=unavailable")
     }
 
     override fun onRevoke() = stopRunner()

@@ -63,6 +63,19 @@ const TUN2SOCKS_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_BURST_CAP: usize = 256;
 static DNS_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
+// Process totals for non-DNS UDP dispatch pressure. The socket queue also
+// carries DNS replies. No per-flow identifiers or successful-packet accounting.
+static BUDGET_DROPS: AtomicU64 = AtomicU64::new(0);
+static FLOW_DROPS: AtomicU64 = AtomicU64::new(0);
+static REPLY_DROPS: AtomicU64 = AtomicU64::new(0);
+static SOCKET_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "android")]
+pub(crate) fn udp_queue_drops() -> [u64; 4] {
+    [&BUDGET_DROPS, &FLOW_DROPS, &REPLY_DROPS, &SOCKET_DROPS]
+        .map(|count| count.load(Ordering::Relaxed))
+}
+
 const UDP_FLOW_QUEUE_CAP: usize = 64;
 // Allow 64 full queues of ordinary MTU-sized datagrams across the TUN.
 // Charge the first packet too, including for tiny or empty datagrams.
@@ -326,6 +339,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                             if let Err(e) = udp_write.send_to(&msg.0, &msg.1, &msg.2) {
                                 logging::bridge_log(&format!("tun2socks: UDP reply send error: {}", e));
                                 if e.kind() != io::ErrorKind::WouldBlock { break; }
+                                SOCKET_DROPS.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         None => break,
@@ -588,6 +602,7 @@ struct UdpQueue {
 impl UdpDispatch {
     fn enqueue(self: &Arc<Self>, key: NatKey, payload: Vec<u8>, flow_tasks: &FlowTasks) {
         let Some(payload) = PendingDatagram::admit(payload, &self.budget) else {
+            BUDGET_DROPS.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let mut queues = self.queues.lock();
@@ -595,8 +610,11 @@ impl UdpDispatch {
             if let Some(queue) = queues.get(&key).filter(|queue| !queue.flush.is_flushed()) {
                 match queue.tx.try_send(payload) {
                     Err(mpsc::error::TrySendError::Closed(payload)) => payload,
-                    // A full queue only loses the new datagram.
-                    _ => return,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        FLOW_DROPS.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Ok(()) => return,
                 }
             } else {
                 payload
@@ -938,7 +956,9 @@ async fn relay_udp_replies(
         // Reserve before copying; a full queue drops only this reply.
         match reply_tx.try_reserve() {
             Ok(permit) => permit.send((buf[..n].to_vec(), app_dst, app_src)),
-            Err(mpsc::error::TrySendError::Full(())) => {}
+            Err(mpsc::error::TrySendError::Full(())) => {
+                REPLY_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
             Err(mpsc::error::TrySendError::Closed(())) => break,
         }
         // A stream adapter can have many complete replies already buffered.
