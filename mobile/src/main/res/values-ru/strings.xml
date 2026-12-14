@@ -407,4 +407,10 @@
     <string name="proxy_servers_no_matches">Подходящие прокси-серверы не найдены.</string>
     <string name="proxy_servers_node_count">Узлов: %1$d</string>
     <string name="proxy_edit_discard_changes">Отменить несохранённые изменения?</string>
+    <string name="proxy_groups_loading">Loading proxy groups…</string>
+    <string name="proxy_groups_load_failed">Could not load proxy groups. Retry when the controller is available.</string>
+    <string name="proxy_groups_stale">Refresh failed. Showing the last successful list; it may be out of date.</string>
+    <string name="proxy_groups_selection_failed">Could not confirm the selection. Refresh to check the current node.</string>
+    <string name="proxy_groups_retry">Retry</string>
+    <string name="proxy_groups_waiting_profile">Waiting for the selected profile to become active. Node selection is paused.</string>
 </resources>
