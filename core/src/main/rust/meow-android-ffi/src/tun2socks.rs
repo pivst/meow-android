@@ -12,10 +12,10 @@ use crate::engine;
 use crate::logging;
 use crate::owner;
 use futures::{SinkExt, StreamExt};
-use meow_common::{ConnType, Metadata, Network, ProxyConn};
+use meow_common::{AdapterType, ConnType, Metadata, Network, ProxyConn};
 use meow_dns::DnsServer;
-use meow_tunnel::tunnel::TunnelInner;
-use meow_tunnel::udp::{UdpFlushWatch, UdpSession};
+use meow_tunnel::tunnel::{MatchedRule, TunnelInner, UsingProxy};
+use meow_tunnel::udp::{UdpFlushWatch, UdpSession, DEFAULT_UDP_IDLE};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io;
@@ -32,7 +32,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::{trace, warn};
+use tracing::{info, trace, warn};
 
 type UdpMsg = (Vec<u8>, SocketAddr, SocketAddr);
 type AnyIpPktFrame = Vec<u8>;
@@ -45,6 +45,8 @@ type ReplyReaders = Arc<Mutex<HashMap<NatKey, ReplyReader>>>;
 
 struct ReplyReader {
     session: Arc<UdpSession>,
+    target: SocketAddr,
+    retire: Arc<Notify>,
     // The reader drops its sender after cleaning up the NAT entry.
     closed: watch::Receiver<()>,
 }
@@ -686,96 +688,194 @@ impl UdpDispatch {
 }
 
 async fn dispatch_udp(
-    payload: PendingDatagram,
-    (src, dst): NatKey,
+    packet: PendingDatagram,
+    key @ (src, dst): NatKey,
     udp: &UdpDispatch,
     inner: &Arc<TunnelInner>,
 ) -> Option<watch::Receiver<()>> {
-    let reader_flush = inner.udp_flush_watch();
-
-    let mut metadata = Metadata {
-        network: Network::Udp,
-        conn_type: ConnType::Inner,
-        src_ip: Some(src.ip()),
-        src_port: src.port(),
-        dst_ip: Some(dst.ip()),
-        dst_port: dst.port(),
-        ..Default::default()
-    };
-
-    // Derive the NAT key exactly as `handle_udp` does, so the session it
-    // creates is the one found below. An unmapped fake-IP is dropped (#618),
-    // and a fake-IP rewritten back to its hostname still needs a real
-    // address even when no rule asks for one.
-    if matches!(
-        inner.pre_handle_metadata(&mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
-        return None;
+    let payload = packet.bytes;
+    let session = inner
+        .nat_table
+        .get(&key)
+        .map(|entry| Arc::clone(entry.value()));
+    let reader = session.as_ref().and_then(|session| {
+        udp.reply_readers
+            .lock()
+            .get(&key)
+            .filter(|reader| Arc::ptr_eq(&reader.session, session))
+            .map(|reader| {
+                (
+                    reader.target,
+                    reader.closed.clone(),
+                    Arc::clone(&reader.retire),
+                )
+            })
+    });
+    if let Some((target, closed, retire)) = reader {
+        let session = session.expect("reader matched the session");
+        let written = tokio::time::timeout(
+            DEFAULT_UDP_IDLE,
+            session.conn.write_packet(&payload, &target),
+        )
+        .await;
+        if !matches!(written, Ok(Ok(n)) if n == payload.len()) {
+            // A failed or partial write retires the association; this datagram
+            // is never sent again, even if the peer saw some bytes.
+            inner
+                .nat_table
+                .remove_if(&key, |_, entry| Arc::ptr_eq(entry, &session));
+            let _ = session.conn.close();
+            retire.notify_one();
+            return None;
+        }
+        session.touch();
+        return Some(closed);
     }
-    inner.pre_resolve(&mut metadata).await;
-    if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
-        metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
-    }
-    let resolved_ip = metadata.dst_ip?;
-    let key = (src, SocketAddr::new(resolved_ip, metadata.dst_port));
 
-    // Rules run once per flow, on the packet that opens its session; the
-    // packets after it skip the owner lookup's binder round trip.
-    let _setup;
-    if !inner.nat_table.contains_key(&key) {
-        // Waiting holds only this flow's charged packet, never the lwIP loop.
-        _setup = udp.setups.acquire().await.ok()?;
+    let flush = inner.udp_flush_watch();
+    let _setup = udp.setups.acquire().await.ok()?;
+    let opened = tokio::time::timeout(DEFAULT_UDP_IDLE, async {
+        let mut metadata = Metadata {
+            network: Network::Udp,
+            conn_type: ConnType::Inner,
+            src_ip: Some(src.ip()),
+            src_port: src.port(),
+            dst_ip: Some(dst.ip()),
+            dst_port: dst.port(),
+            ..Default::default()
+        };
+
+        if matches!(
+            inner.pre_handle_metadata(&mut metadata),
+            meow_tunnel::PreHandleVerdict::Drop
+        ) {
+            return None;
+        }
         apply_owner(
             &mut metadata,
             owner::lookup(owner::IPPROTO_UDP, src, dst).await,
         );
-    }
 
-    meow_tunnel::udp::handle_udp(inner, &payload.bytes, src, metadata).await;
-    if reader_flush.is_flushed() {
+        // The app tuple is the NAT key even when FakeIP becomes a hostname.
+        // Keep name-capable outbounds on that hostname without a local query.
+        let hosts_override = if metadata.domain_udp_target().is_some() {
+            match inner.resolver().resolve_hosts_override(&metadata.host).await {
+                meow_dns::HostsOverride::None => false,
+                meow_dns::HostsOverride::Resolved(ip) => {
+                    metadata.dst_ip = Some(ip);
+                    true
+                }
+                meow_dns::HostsOverride::NoEnabledAddress => {
+                    warn!("UDP hosts override for {} resolved no enabled address", metadata.host);
+                    return None;
+                }
+            }
+        } else {
+            false
+        };
+        let Some(resolved) = inner.resolve_proxy_lazy(&mut metadata).await else {
+            warn!("no matching rule for UDP {}", metadata.remote_address());
+            return None;
+        };
+        info!(
+            "UDP {} --> {} match {} using {}",
+            src,
+            metadata.remote_address(),
+            MatchedRule::new(
+                &resolved.rule_name,
+                &resolved.rule_payload,
+                resolved.adapter.name()
+            ),
+            UsingProxy::new(resolved.adapter.as_ref(), &metadata)
+        );
+        let proxy = resolved.adapter.as_ref();
+        let dial = if hosts_override {
+            let mut lease = meow_proxy::group::UdpSelectionLease::default();
+            lease
+                .dial(async {
+                    meow_proxy::group::prime_udp_selection_shape(proxy, &metadata).await;
+                    inner.dial_udp_hosts_override(&resolved, &mut metadata).await
+                })
+                .await
+        } else {
+            inner
+                .dial_udp_with_literal_retry_routed(
+                    proxy,
+                    &mut metadata,
+                    &resolved.rule_name,
+                    &resolved.rule_payload,
+                )
+                .await
+        };
+        let conn = match dial {
+            Ok(conn) => conn,
+            Err(error) => {
+                warn!(
+                    "UDP dial error for {} -> {}: {}",
+                    src,
+                    metadata.remote_address(),
+                    error
+                );
+                return None;
+            }
+        };
+        let claimed = (resolved.adapter.adapter_type() == AdapterType::Dns).then_some(dst);
+        let target = metadata.dns_udp_dst(claimed);
+        let session = Arc::new(UdpSession::new(conn, Arc::from(resolved.adapter.name())));
+        drop(resolved);
+        if !flush.is_flushed() {
+            match session.conn.write_packet(&payload, &target).await {
+                Ok(n) if n == payload.len() => return Some((session, target)),
+                Err(error) => warn!(
+                    "UDP initial write error for {} -> {}: {}",
+                    src,
+                    metadata.remote_address(),
+                    error
+                ),
+                Ok(_) => {}
+            }
+        }
+
+        let _ = session.conn.close();
+        None
+    })
+    .await;
+    let (session, target) = opened.ok().flatten()?;
+    let mut readers = udp.reply_readers.lock();
+    inner.nat_table.insert(key, Arc::clone(&session));
+    if flush.is_flushed() {
+        inner
+            .nat_table
+            .remove_if(&key, |_, entry| Arc::ptr_eq(entry, &session));
+        let _ = session.conn.close();
         return None;
     }
-
-    let session = inner.nat_table.get(&key).map(|r| Arc::clone(r.value()))?;
-    let mut readers = udp.reply_readers.lock();
-    if let Some(reader) = readers
-        .get(&key)
-        .filter(|reader| Arc::ptr_eq(&reader.session, &session))
-    {
-        return Some(reader.closed.clone());
-    }
+    let retire = Arc::new(Notify::new());
     let (alive, closed) = watch::channel(());
     readers.insert(
         key,
         ReplyReader {
             session: Arc::clone(&session),
+            target,
+            retire: Arc::clone(&retire),
             closed: closed.clone(),
         },
     );
     track_flow_task(
         &udp.reply_tasks,
-        spawn_udp_reply_reader(
-            key,
-            session,
-            (src, dst),
-            udp,
-            Arc::clone(inner),
-            alive,
-            reader_flush,
-        ),
+        spawn_udp_reply_reader(key, session, udp, Arc::clone(inner), alive, flush, retire),
     );
     Some(closed)
 }
 
 fn spawn_udp_reply_reader(
-    key: NatKey,
+    key @ (app_src, app_dst): NatKey,
     session: Arc<UdpSession>,
-    (app_src, app_dst): NatKey,
     udp: &UdpDispatch,
-    tunnel_inner: Arc<meow_tunnel::tunnel::TunnelInner>,
+    tunnel_inner: Arc<TunnelInner>,
     alive: watch::Sender<()>,
     mut flush: UdpFlushWatch,
+    retire: Arc<Notify>,
 ) -> JoinHandle<()> {
     let reply_tx = udp.reply_tx.clone();
     let reply_readers = udp.reply_readers.clone();
@@ -791,8 +891,9 @@ fn spawn_udp_reply_reader(
             tokio::select! {
                 biased;
                 () = flush.flushed() => break,
-                () = &mut relay => break,
                 () = reply_tx.closed() => break,
+                () = retire.notified() => break,
+                () = &mut relay => break,
                 _ = check.tick() => {
                     // Stop once the session left the NAT table (swept, failed
                     // a write, flushed) or went idle both ways.
@@ -800,7 +901,7 @@ fn spawn_udp_reply_reader(
                         .nat_table
                         .get(&key)
                         .is_some_and(|s| Arc::ptr_eq(s.value(), &session));
-                    if !live || session.idle_for() >= meow_tunnel::udp::DEFAULT_UDP_IDLE {
+                    if !live || session.idle_for() >= DEFAULT_UDP_IDLE {
                         break;
                     }
                 }
@@ -808,9 +909,13 @@ fn spawn_udp_reply_reader(
         }
         // Compare-and-remove: a newer session under the same key keeps its
         // NAT entry and its own reader.
-        tunnel_inner
+        if tunnel_inner
             .nat_table
-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
+            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session))
+            .is_some()
+        {
+            let _ = session.conn.close();
+        }
         let mut readers = reply_readers.lock();
         if readers
             .get(&key)
@@ -834,14 +939,14 @@ async fn relay_udp_replies(
     while let Ok((n, _from)) = session.conn.read_packet(&mut buf).await {
         // Replies are activity too: refresh the NAT sweeper's idle clock.
         session.touch();
-        let msg: UdpMsg = (buf[..n].to_vec(), app_dst, app_src);
-        // Backpressure loses this datagram without ending the association.
-        if matches!(
-            reply_tx.try_send(msg),
-            Err(mpsc::error::TrySendError::Closed(_))
-        ) {
-            break;
+        // Reserve before copying; a full queue drops only this reply.
+        match reply_tx.try_reserve() {
+            Ok(permit) => permit.send((buf[..n].to_vec(), app_dst, app_src)),
+            Err(mpsc::error::TrySendError::Full(())) => {}
+            Err(mpsc::error::TrySendError::Closed(())) => break,
         }
+        // A stream adapter can have many complete replies already buffered.
+        tokio::task::consume_budget().await;
     }
 }
 
@@ -1001,7 +1106,7 @@ mod tests {
     use super::*;
     use crate::test_support::{dns_query, from_the_profile_nameserver, txt_nameserver, SERIAL};
     use std::collections::HashSet;
-    use std::net::{SocketAddrV4, UdpSocket};
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::net::UnixDatagram;
     use std::time::Instant;
@@ -1113,14 +1218,16 @@ mod tests {
 
     impl UdpTun {
         fn start() -> Self {
+            Self::start_with_config(
+                "mode: rule\nrules: ['MATCH,DIRECT']\ndns:\n  nameserver: ['udp://127.0.0.1:9']\n",
+            )
+        }
+
+        fn start_with_config(config: &str) -> Self {
             let home = std::env::temp_dir().join(format!("meow-udp-{}", std::process::id()));
             let meow = home.join("meow");
             std::fs::create_dir_all(&meow).unwrap();
-            std::fs::write(
-                meow.join("config.yaml"),
-                "mode: rule\nrules: ['MATCH,DIRECT']\ndns:\n  nameserver: ['udp://127.0.0.1:9']\n",
-            )
-            .unwrap();
+            std::fs::write(meow.join("config.yaml"), config).unwrap();
             *crate::HOME_DIR.lock() = Some(meow.to_str().unwrap().to_string());
             let mut running = Self { home, tun: None };
             assert_eq!(
@@ -1221,6 +1328,236 @@ mod tests {
                 return Ok(u32::from_be_bytes(reply.payload.try_into().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn udp_fakeip_aliases_keep_separate_associations_and_reply_sources() {
+        let _serial = SERIAL.lock();
+        let tun = UdpTun::start_with_config(
+            "hosts:\n  pinned.invalid: 127.0.0.1\nmode: rule\nrules: ['DOMAIN-SUFFIX,invalid,DIRECT', 'MATCH,DIRECT']\ndns:\n  nameserver: ['udp://127.0.0.1:9']\n  response-rules:\n    - {match: '*', action: fake-ip, types: [A]}\n",
+        );
+        let remote = udp_remote();
+        let installer = engine::tunnel().unwrap();
+        let route = installer.route_snapshot();
+        let mut proxies = route.proxies.as_ref().clone();
+        let (names, metadata) = std::sync::mpsc::channel();
+        let dial = Arc::new(meow_config::proxy_parser::WrappedProxy::new(Box::new(
+            NameDial {
+                direct: Arc::clone(&proxies["DIRECT"]),
+                names,
+            },
+        )));
+        proxies.insert("DIRECT".into(), dial);
+        installer.update_proxies(proxies, route.dialer_registry.clone());
+
+        let resolver = installer.inner().resolver();
+        let remote_port = remote.local_addr().unwrap().port();
+        let rt = crate::get_runtime();
+        let mut associations = Vec::new();
+        for name in ["one.invalid", "two.invalid", "pinned.invalid"] {
+            let ip = if name == "pinned.invalid" {
+                // A saved app tuple can predate an added hosts entry.
+                resolver
+                    .fakeip_pool_over(resolver.fake_ip_v4_net().unwrap())
+                    .unwrap()
+                    .lookup(name)
+            } else {
+                rt.block_on(resolver.lookup_ipv4(name)).unwrap()
+            };
+            assert!(resolver.in_fake_ip_range(ip));
+            let std::net::IpAddr::V4(ip) = ip else {
+                panic!("IPv4 alias")
+            };
+            let sequence = associations.len() as u32;
+            tun.peer()
+                .send(&udp_packet(SocketAddrV4::new(ip, remote_port), sequence))
+                .unwrap();
+            let (out, from) = recv_sequence(&remote).unwrap();
+            assert_eq!(out, sequence);
+            let observed = metadata.recv_timeout(Duration::from_secs(1)).unwrap();
+            if name == "pinned.invalid" {
+                assert_eq!(observed, (String::new(), Some(Ipv4Addr::LOCALHOST.into())));
+            } else {
+                assert_eq!(observed, (name.to_owned(), None));
+            }
+            // The controller keeps the request hostname and matching rule
+            // even when a hosts override requires a literal terminal dial.
+            let rows = installer.statistics().active_connections();
+            let row = rows
+                .iter()
+                .find(|row| row.metadata.host == name)
+                .expect("tracked UDP request");
+            assert_eq!(row.rule, "DomainSuffix");
+            assert_eq!(row.rule_payload, "invalid");
+            associations.push(from);
+            remote.send_to(&out.to_be_bytes(), from).unwrap();
+            tun.peer()
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut frame = [0; 1500];
+            loop {
+                let len = tun.peer().recv(&mut frame).unwrap();
+                if parse_udp_packet(&frame[..len]).is_some_and(|p| p.dst_port == 40000) {
+                    assert_eq!(&frame[12..16], &ip.octets());
+                    assert_eq!(&frame[28..len], &out.to_be_bytes());
+                    break;
+                }
+            }
+        }
+        assert_ne!(associations[0], associations[1]);
+    }
+
+    struct NameDial {
+        direct: Arc<dyn meow_common::Proxy>,
+        names: std::sync::mpsc::Sender<(String, Option<std::net::IpAddr>)>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for NameDial {
+        fn name(&self) -> &str {
+            self.direct.name()
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.direct.adapter_type()
+        }
+        fn addr(&self) -> &str {
+            self.direct.addr()
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        fn health(&self) -> &meow_common::adapter::ProxyHealth {
+            self.direct.health()
+        }
+        async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            self.direct.dial_tcp(metadata).await
+        }
+        async fn dial_udp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.names
+                .send((metadata.host.to_string(), metadata.dst_ip))
+                .unwrap();
+            self.direct
+                .dial_udp(&Metadata {
+                    host: "localhost".into(),
+                    ..metadata.clone()
+                })
+                .await
+        }
+    }
+
+    #[test]
+    fn udp_1025_live_tuples_keep_the_earliest_association() {
+        let _serial = SERIAL.lock();
+        let remote = udp_remote();
+        let tun = UdpTun::start();
+        let SocketAddr::V4(dst) = remote.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut associations = HashSet::new();
+        let mut first = None;
+        for seq in 0..1025u32 {
+            let mut pkt = udp_packet(dst, seq);
+            pkt[20..22].copy_from_slice(&(40000 + seq as u16).to_be_bytes());
+            tun.peer().send(&pkt).unwrap();
+            let (out, association) = recv_sequence(&remote).unwrap();
+            assert_eq!(out, seq);
+            assert!(associations.insert(association));
+            if seq == 0 {
+                first = Some(association);
+            }
+        }
+        tun.send(&remote, 1025);
+        assert_eq!(recv_sequence(&remote).unwrap(), (1025, first.unwrap()));
+        let tunnel = engine::tunnel().unwrap();
+        assert_eq!(tunnel.inner().nat_table.len(), 1025);
+        drop(tun);
+        assert!(tunnel.inner().nat_table.is_empty());
+    }
+
+    fn udp6_packet(dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let src = "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let std::net::IpAddr::V6(ip) = dst.ip() else {
+            unreachable!()
+        };
+        let udp_len = (8 + payload.len()) as u16;
+        let mut frame = vec![0; 48];
+        frame[0] = 0x60;
+        frame[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        frame[6] = 17;
+        frame[7] = 64;
+        frame[8..24].copy_from_slice(&src);
+        frame[24..40].copy_from_slice(&ip.octets());
+        frame[40..42].copy_from_slice(&40000u16.to_be_bytes());
+        frame[42..44].copy_from_slice(&dst.port().to_be_bytes());
+        frame[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        let mut pseudo = frame[8..40].to_vec();
+        pseudo.extend_from_slice(&u32::from(udp_len).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&frame[40..]);
+        if !pseudo.len().is_multiple_of(2) {
+            pseudo.push(0);
+        }
+        let checksum = ipv4_header_checksum(&pseudo);
+        frame[46..48]
+            .copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn udp_ipv6_direct_and_dns_use_the_original_reply_source() {
+        let _serial = SERIAL.lock();
+        let rt = crate::get_runtime();
+        let nameserver = rt.block_on(txt_nameserver());
+        let tun = UdpTun::start_with_config(&format!(
+            "ipv6: true\nmode: rule\nrules: ['MATCH,DIRECT']\ndns:\n  nameserver: ['udp://{nameserver}']\n"
+        ));
+        let remote = UdpSocket::bind("[::1]:0").unwrap();
+        remote
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        tun.peer()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let target = remote.local_addr().unwrap();
+        let payload = 17u32.to_be_bytes();
+        tun.peer().send(&udp6_packet(target, &payload)).unwrap();
+        let (seq, from) = recv_sequence(&remote).unwrap();
+        assert_eq!(seq, 17);
+        assert!(from.is_ipv6());
+        remote.send_to(&payload, from).unwrap();
+
+        let mut reply = [0; 1500];
+        let mut read_reply = |port: u16| loop {
+            let n = tun.peer().recv(&mut reply).unwrap();
+            if n >= 48
+                && reply[0] >> 4 == 6
+                && reply[6] == 17
+                && reply[40..44] == [port.to_be_bytes(), 40000u16.to_be_bytes()].concat()
+            {
+                break reply[..n].to_vec();
+            }
+        };
+        let direct = read_reply(target.port());
+        assert_eq!(&direct[8..24], &std::net::Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(&direct[48..], &payload);
+
+        let dns_target = "[fd00::53]:53".parse().unwrap();
+        tun.peer()
+            .send(&udp6_packet(
+                dns_target,
+                &dns_query("meow-test.invalid", 16),
+            ))
+            .unwrap();
+        let dns = read_reply(53);
+        assert_eq!(
+            &dns[8..24],
+            &"fd00::53".parse::<std::net::Ipv6Addr>().unwrap().octets()
+        );
+        assert!(from_the_profile_nameserver(&dns[48..]));
     }
 
     #[test]
@@ -1821,7 +2158,7 @@ mod tests {
         let rt = crate::get_runtime();
         let nameserver = rt.block_on(txt_nameserver());
         let profile =
-            format!("dns:\n  nameserver: [\"udp://{nameserver}\"]\nrules: ['MATCH,DIRECT']\n");
+            format!("dns:\n  nameserver: [\"udp://{nameserver}\"]\nrules: [MATCH,DIRECT]\n");
         let stripped = engine::strip_and_inject(&profile, engine::DnsUpstreams::Profile).unwrap();
         let config = rt
             .block_on(meow_config::load_config_from_str(&stripped))
