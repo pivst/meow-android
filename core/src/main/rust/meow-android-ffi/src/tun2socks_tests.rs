@@ -1,0 +1,208 @@
+use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use tokio::time::timeout;
+
+fn pair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    assert_eq!(
+        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+        0
+    );
+    for fd in fds {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as _,
+                )
+            },
+            0
+        );
+    }
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+// Pipes give a real EAGAIN boundary on Linux and Darwin. Each 256-byte
+// record is below POSIX PIPE_BUF, so a write is complete or uncommitted.
+// Darwin AF_UNIX datagrams report ENOBUFS, not writable-fd backpressure.
+fn pressure_pair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    for fd in fds {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+    }
+    unsafe { (OwnedFd::from_raw_fd(fds[1]), OwnedFd::from_raw_fd(fds[0])) }
+}
+
+async fn recv(fd: &AsyncFd<RawFd>) -> Vec<u8> {
+    let mut data = vec![0; 256];
+    loop {
+        let mut ready = fd.readable().await.unwrap();
+        match ready.try_io(|fd| {
+            let n = unsafe { libc::read(*fd.get_ref(), data.as_mut_ptr().cast(), data.len()) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(n)) => {
+                data.truncate(n);
+                return data;
+            }
+            Ok(Err(e)) => panic!("read: {e}"),
+            Err(_) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn blocked_writer_bounds_producers_and_resumes_whole_packets_once() {
+    let (left, right) = pressure_pair();
+    // SAFETY: left owns the unchanged open fd until after the writer joins.
+    let fd = Arc::new(unsafe { AsyncFd::register(left.as_raw_fd()).unwrap() });
+    // SAFETY: right outlives this registration; neither value changes its fd.
+    let peer = unsafe { AsyncFd::register(right.as_raw_fd()).unwrap() };
+    let (tx, rx) = mpsc::channel(8);
+    let sent = Arc::new(AtomicU64::new(0));
+    let writer = tokio::spawn(write_tun(fd, rx));
+    let count = Arc::clone(&sent);
+    let producer = tokio::spawn(async move {
+        for index in 0..512usize {
+            tx.send(vec![(index % 251) as u8; 256]).await.unwrap();
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        sent.load(Ordering::Relaxed) < 512,
+        "queue failed to backpressure producer"
+    );
+    timeout(Duration::from_secs(3), async {
+        for index in 0..512usize {
+            assert_eq!(recv(&peer).await, vec![(index % 251) as u8; 256]);
+        }
+        producer.await.unwrap();
+        writer.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn aborting_a_blocked_writer_releases_waiting_producer() {
+    let (left, _right) = pressure_pair();
+    // SAFETY: left owns the unchanged open fd until after the writer joins.
+    let fd = Arc::new(unsafe { AsyncFd::register(left.as_raw_fd()).unwrap() });
+    let (tx, rx) = mpsc::channel(8);
+    let writer = tokio::spawn(write_tun(fd, rx));
+    let producer = tokio::spawn(async move {
+        loop {
+            if tx.send(vec![7; 256]).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!writer.is_finished());
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(1), producer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn runtime_stop_retains_join_and_invalid_start_does_not_claim_generation() {
+    let _serial = crate::test_support::SERIAL.lock();
+    assert!(start(-1, 0).is_err());
+    let (left, _peer) = pair();
+    start(left.as_raw_fd(), 0).unwrap();
+    {
+        let _runtime = crate::get_runtime().enter();
+        stop();
+        assert!(
+            TUN2SOCKS_TASK.lock().is_some(),
+            "runtime stop detached the generation"
+        );
+    }
+    stop();
+    assert!(TUN2SOCKS_TASK.lock().is_none());
+    assert!(!TUN2SOCKS_ACTIVE.load(Ordering::SeqCst));
+    // Reuse the same host fd after fully joined teardown.
+    start(left.as_raw_fd(), 0).unwrap();
+    stop();
+    assert!(!TUN2SOCKS_ACTIVE.load(Ordering::SeqCst));
+}
+
+#[test]
+fn repeated_stop_joins_the_shared_core_before_next_generation() {
+    let _serial = crate::test_support::SERIAL.lock();
+    for _ in 0..30 {
+        let (left, _peer) = pair();
+        start(left.as_raw_fd(), 0).unwrap();
+        // Covers stopping before startup has had a chance to await fd readiness.
+        let before = std::time::Instant::now();
+        stop();
+        assert!(before.elapsed() < Duration::from_secs(2));
+        assert!(!TUN2SOCKS_ACTIVE.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn stop_joins_even_while_ingress_stays_readable() {
+    let _serial = crate::test_support::SERIAL.lock();
+    let (left, peer) = pair();
+    start(left.as_raw_fd(), 0).unwrap();
+    let finished = Arc::new(AtomicBool::new(false));
+    let exit = Arc::clone(&finished);
+    let producer = std::thread::spawn(move || {
+        // Valid empty IPv4 UDP packets exercise the real stack ingress queue.
+        let mut packet = [0u8; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[172, 19, 0, 2]);
+        packet[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        packet[20..22].copy_from_slice(&42000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&19091u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let mut sum = 0u32;
+        for pair in packet[..20].as_chunks::<2>().0 {
+            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 65535) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !exit.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            unsafe {
+                libc::write(peer.as_raw_fd(), packet.as_ptr().cast(), packet.len());
+            }
+            std::thread::yield_now();
+        }
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let before = std::time::Instant::now();
+    stop();
+    finished.store(true, Ordering::Relaxed);
+    producer.join().unwrap();
+    assert!(before.elapsed() < Duration::from_secs(2));
+    assert!(!TUN2SOCKS_ACTIVE.load(Ordering::SeqCst));
+}

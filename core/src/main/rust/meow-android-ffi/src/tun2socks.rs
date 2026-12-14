@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::os::raw::c_void;
 use std::os::unix::io::RawFd;
 use std::pin::Pin;
@@ -173,6 +174,41 @@ pub fn stop() {
     });
 }
 
+// At most 256 whole IP packets (plus one in the writer). Producers park on
+// saturation; cancellation drops only whole packets, never replays a prefix.
+const TUN_EGRESS_CAP: usize = 256;
+
+async fn write_tun(
+    tun: Arc<AsyncFd<RawFd>>,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    while let Some(packet) = packets.recv().await {
+        loop {
+            let mut ready = tun.writable().await?;
+            match ready.try_io(|fd| {
+                let written =
+                    unsafe { libc::write(*fd.get_ref(), packet.as_ptr().cast(), packet.len()) };
+                if written < 0 {
+                    Err(io::Error::last_os_error())
+                } else if written as usize != packet.len() {
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial TUN packet write",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }) {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => continue, // EAGAIN: park until writable, no polling.
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Main tun2socks loop
 // ---------------------------------------------------------------------------
@@ -180,8 +216,17 @@ pub fn stop() {
 async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     logging::bridge_log("tun2socks: building lwip netstack");
 
+    // One registration owns both readiness directions and is dropped only
+    // after both fd users have joined.
+    // SAFETY: start validates this descriptor before publishing the task.
+    // Kotlin retains the same TUN fd until the JNI stop call joins this loop
+    // and both fd users; raw fd registration does not take ownership or close it.
+    let tun = Arc::new(unsafe {
+        AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE)?
+    });
     let (mut stack, mut tcp_listener, udp_socket) =
-        lwip::NetStack::with_buffer_size(1024, 256).map_err(|e| io::Error::other(e.to_string()))?;
+        lwip::NetStack::with_mtu(1500).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut core_done = stack.core_done();
 
     let (udp_write, mut udp_read) = udp_socket.split();
 
@@ -196,18 +241,15 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     });
 
     let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(256);
-    let (egress_tx, mut egress_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (egress_tx, egress_rx) = mpsc::channel::<Vec<u8>>(TUN_EGRESS_CAP);
     let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
     let flow_tasks = Arc::new(FlowTasks::default());
 
-    let egress_tx_lwip = egress_tx.clone();
-    let udp_lwip = udp.clone();
+    let egress_tx_lwip = egress_tx;
+    let udp_lwip = Arc::clone(&udp);
     let flow_tasks_lwip = flow_tasks.clone();
-    // lwip's Rust listener/socket wrappers are backed by C callbacks that
-    // mutate Rust queues and wakers through raw pointers. Keep all wrapper
-    // polling and UDP writes on one task; detached tasks only own accepted
-    // streams or proxy-side work.
-    let lwip_handle = tokio::spawn(async move {
+    // The shared lwIP core owns all C state; these handles are bounded channels.
+    let mut lwip_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
                 pkt = stack_ingress_rx.recv() => {
@@ -223,7 +265,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 }
                 pkt = stack.next() => {
                     match pkt {
-                        Some(Ok(frame)) => { let _ = egress_tx_lwip.send(frame); }
+                        Some(Ok(frame)) => { if egress_tx_lwip.send(frame).await.is_err() { break; } }
                         Some(Err(e)) => {
                             logging::bridge_log(&format!("stack recv error: {}", e));
                             break;
@@ -286,7 +328,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                         Some(msg) => {
                             if let Err(e) = udp_write.send_to(&msg.0, &msg.1, &msg.2) {
                                 logging::bridge_log(&format!("tun2socks: UDP reply send error: {}", e));
-                                break;
+                                if e.kind() != io::ErrorKind::WouldBlock { break; }
                             }
                         }
                         None => break,
@@ -296,29 +338,12 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
         }
     });
 
-    let tun_writer_handle = tokio::spawn(async move {
-        while let Some(pkt) = egress_rx.recv().await {
-            let mut retries = 0u32;
-            loop {
-                let written = unsafe { libc::write(fd, pkt.as_ptr() as *const c_void, pkt.len()) };
-                if written >= 0 {
-                    break;
-                }
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if errno == libc::EAGAIN && retries < 3 {
-                    retries += 1;
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                break;
-            }
-        }
-    });
+    let mut tun_writer_handle = tokio::spawn(write_tun(Arc::clone(&tun), egress_rx));
 
     // TUN reader: forwards raw IP packets for common reassembly. It sleeps in
     // epoll until the fd is readable: an idle VPN must not keep waking the
     // CPU, as polling the fd every 200 µs did (~750 wakeups a second).
-    let tun_reader_handle = tokio::spawn(async move {
+    let mut tun_reader_handle = tokio::spawn(async move {
         // Taken before the flag is read: notify_waiters() reaches a Notified
         // from the moment it exists, so a stop() in between is not lost.
         let stopped = TUN2SOCKS_STOP_NOTIFY.notified();
@@ -326,17 +351,6 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
         if TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
             return;
         }
-        // Dropped when this task ends, which stop() waits for, so the fd
-        // leaves epoll before Kotlin closes it.
-        // SAFETY: for that reason `fd` stays open, and the same TUN, for the
-        // AsyncFd's whole life.
-        let tun = match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
-            Ok(tun) => tun,
-            Err(e) => {
-                logging::bridge_log(&format!("tun2socks: cannot poll the TUN fd: {}", e));
-                return;
-            }
-        };
         let mut read_buf = vec![0u8; 65535];
 
         loop {
@@ -352,8 +366,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
             };
 
             loop {
-                let n =
-                    unsafe { libc::read(fd, read_buf.as_mut_ptr() as *mut c_void, read_buf.len()) };
+                let n = unsafe { libc::read(fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
                 if n <= 0 {
                     // EAGAIN: drained. Any other failure also waits for the
                     // next packet rather than retrying at once, which would
@@ -372,19 +385,48 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
         }
     });
 
-    let _ = tun_reader_handle.await;
-
+    // Failure or stop in either direction retires the whole TUN generation.
+    // Aborting the stack pump releases stack ingress even if egress is saturated.
+    // Stop must also wake the supervisor: the reader can be parked on a full
+    // ingress queue while the stack pump is parked on bounded egress. Keeping stop
+    // only in the reader's fd-readiness branch would deadlock this cycle.
+    let stopped = TUN2SOCKS_STOP_NOTIFY.notified();
+    tokio::pin!(stopped);
+    tokio::select! {
+        _ = async {
+            if !TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
+                stopped.await;
+            }
+        } => {},
+        _ = &mut tun_reader_handle => {},
+        _ = &mut lwip_handle => {},
+        result = &mut tun_writer_handle => {
+            if let Ok(Err(error)) = result {
+                logging::bridge_log(&format!("tun2socks: writer stopped: {error}"));
+            }
+        },
+    }
+    for handle in [&mut tun_reader_handle, &mut lwip_handle] {
+        if !handle.is_finished() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+    if !tun_writer_handle.is_finished() {
+        tun_writer_handle.abort();
+        let _ = tun_writer_handle.await;
+    }
     abort_flow_tasks(&flow_tasks).await;
-    let _ = lwip_handle.await;
-    abort_flow_tasks(&flow_tasks).await;
-    // Closing lwIP's reply receiver wakes idle readers as well as active
-    // ones. No dispatch task can start another reader after the joins above.
+    // Dropping the stack pump closes its reply receiver. Dispatch has joined,
+    // so no new readers can be started while the existing ones exit.
     let reply_tasks = std::mem::take(&mut *udp.reply_tasks.lock());
     for reader in reply_tasks {
         let _ = reader.await;
     }
-    tun_writer_handle.abort();
-    let _ = tun_writer_handle.await;
+    core_done
+        .wait_for(|done| *done)
+        .await
+        .map_err(|_| io::Error::other("lwIP core exited without teardown confirmation"))?;
 
     logging::bridge_log("tun2socks: exiting");
     Ok(())
@@ -1448,6 +1490,28 @@ mod tests {
         let remote_port = remote.local_addr().unwrap().port();
 
         let peer = tun.peer();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // Darwin's fake datagram TUN returns ENOBUFS when the peer queue
+            // fills. Let it absorb the whole burst so this test measures the
+            // bounded engine queues and association reuse.
+            let bytes: libc::c_int = 2 * 1024 * 1024;
+            // SAFETY: peer owns the socket and bytes outlives setsockopt.
+            assert_eq!(
+                unsafe {
+                    libc::setsockopt(
+                        peer.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        (&bytes as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&bytes) as libc::socklen_t,
+                    )
+                },
+                0
+            );
+        }
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let delivered = std::thread::scope(|scope| {
             let drain = scope.spawn(|| {
@@ -1742,3 +1806,7 @@ mod tests {
         assert!(untouched.process.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tun2socks_tests.rs"]
+mod regression_tests;
