@@ -58,8 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.madeye.meow.R
 import io.github.madeye.meow.api.RouteMode
+import io.github.madeye.meow.bg.WifiIdentity
 import io.github.madeye.meow.preference.WifiModeCommand
-import io.github.madeye.meow.preference.WifiModeCommand.Action
 import io.github.madeye.meow.preference.WifiModeCommand.Result
 import io.github.madeye.meow.preference.WifiModeRule
 import io.github.madeye.meow.preference.WifiModeState
@@ -95,17 +95,22 @@ internal fun NetworksScreen(
         modifier = Modifier.testTag("wifi_networks"),
     ) {
         item {
+            val supported = WifiIdentity.supported(Build.VERSION.SDK_INT)
             GlassCard {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(R.string.wifi_switch_title), style = MaterialTheme.typography.titleMedium)
-                        Text(stringResource(R.string.wifi_switch_subtitle), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.meow.mutedText)
+                        Text(
+                            stringResource(if (supported) R.string.wifi_switch_subtitle else R.string.wifi_unsupported),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.meow.mutedText,
+                        )
                     }
                     val switchLabel = stringResource(R.string.wifi_switch_title)
                     Switch(
-                        checked = state.config.enabled,
-                        onCheckedChange = { send(WifiModeCommand(Action.Enable, enabled = it)) },
+                        checked = supported && state.config.enabled,
+                        enabled = supported,
+                        onCheckedChange = { send(WifiModeCommand.Configure(enabled = it)) },
                         modifier = Modifier.testTag("wifi_switch").semantics { contentDescription = switchLabel },
                     )
                 }
@@ -168,7 +173,7 @@ internal fun NetworksScreen(
                             key(rule.ssid) {
                                 if (index > 0) HorizontalDivider(color = MaterialTheme.meow.border)
                                 RememberedNetworkRow(rule, onEdit = { editing = rule.ssid }) {
-                                    val result = onCommand(WifiModeCommand(Action.Forget, ssid = rule.ssid))
+                                    val result = onCommand(WifiModeCommand.SetRule(rule.ssid, null))
                                     updateError = result == Result.Failed
                                     result == Result.Applied
                                 }
@@ -189,13 +194,13 @@ internal fun NetworksScreen(
                         Switch(
                             checked = state.followsProfile,
                             onCheckedChange = { followProfile ->
-                                send(WifiModeCommand(Action.SetDefault, if (followProfile) null else state.defaultMode))
+                                send(WifiModeCommand.Configure(if (followProfile) null else state.defaultMode))
                             },
                             modifier = Modifier.testTag("wifi_follow_profile").semantics { contentDescription = follow },
                         )
                     }
                     if (!state.followsProfile) {
-                        ModeSegments(state.defaultMode) { send(WifiModeCommand(Action.SetDefault, it)) }
+                        ModeSegments(state.defaultMode) { send(WifiModeCommand.Configure(it)) }
                     }
                 }
             }
@@ -387,7 +392,7 @@ internal fun NetworkEditSheet(
                 )
             }
             if (rule != null) {
-                TextButton(onClick = { submit(WifiModeCommand(Action.Forget, ssid = rule.ssid)) }, enabled = !busy) {
+                TextButton(onClick = { submit(WifiModeCommand.SetRule(rule.ssid, null)) }, enabled = !busy) {
                     Text(stringResource(R.string.wifi_forget), color = MaterialTheme.meow.danger)
                 }
             }
@@ -400,7 +405,7 @@ internal fun NetworkEditSheet(
                     }
                     if (error == null) {
                         val dns = if (Build.VERSION.SDK_INT < 29) null else if (mode == RouteMode.Direct && wifiDns) "wifi" else "profile"
-                        submit(WifiModeCommand(if (rule == null) Action.Add else Action.Edit, mode, name, dns = dns))
+                        submit(WifiModeCommand.SetRule(name, mode, dns, create = rule == null))
                     }
                 },
                 enabled = !busy,
