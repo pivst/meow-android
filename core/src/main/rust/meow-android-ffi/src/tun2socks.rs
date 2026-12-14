@@ -106,6 +106,9 @@ fn warn_capped(slot: &AtomicU64, msg: &str) {
 }
 
 pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
+    // Serialize publication with stop: a successful start always has a join
+    // handle before a host stop can return and close its fd.
+    let mut task = TUN2SOCKS_TASK.lock();
     if TUN2SOCKS_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -130,7 +133,7 @@ pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
         TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
         logging::bridge_log("tun2socks exited");
     });
-    *TUN2SOCKS_TASK.lock() = Some(handle);
+    *task = Some(handle);
 
     Ok(())
 }
@@ -145,30 +148,29 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Request shutdown and block until the session's reader/writer tasks have
-/// stopped using the TUN fd (bounded by `TUN2SOCKS_STOP_TIMEOUT`).
+/// JNI callers join the reader, writer and lwIP core before Kotlin closes
+/// the fd. A runtime caller only requests stop and retains the join handle.
 pub fn stop() {
+    let mut task = TUN2SOCKS_TASK.lock();
     TUN2SOCKS_STOP_REQUESTED.store(true, Ordering::SeqCst);
     TUN2SOCKS_STOP_NOTIFY.notify_waiters();
-    let Some(handle) = TUN2SOCKS_TASK.lock().take() else {
-        return;
-    };
-    // Only block from a non-runtime thread (JNI callers); block_on would
-    // panic inside a tokio worker.
     if tokio::runtime::Handle::try_current().is_ok() {
         return;
     }
-    // `timeout()` registers with the current runtime's timer, and a JNI
-    // thread is only inside one within `block_on` — so build it there. Built
-    // as the argument it panicked ("no reactor running") on every stop, and
-    // a panic cannot unwind out of a JNI entry point: :vpn aborted.
-    let rt = crate::get_runtime();
-    if rt
-        .block_on(async move { tokio::time::timeout(TUN2SOCKS_STOP_TIMEOUT, handle).await })
-        .is_err()
-    {
-        logging::bridge_log("tun2socks: stop timed out waiting for shutdown");
-    }
+    let Some(mut handle) = task.take() else {
+        return;
+    };
+    crate::get_runtime().block_on(async {
+        if tokio::time::timeout(TUN2SOCKS_STOP_TIMEOUT, &mut handle)
+            .await
+            .is_err()
+        {
+            // A timeout is diagnostic, never permission to detach tasks that
+            // can still touch the host fd or lwIP's process-global state.
+            logging::bridge_log("tun2socks: waiting for shutdown beyond budget");
+            let _ = handle.await;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
