@@ -684,9 +684,16 @@ fn stop_engine() {
         // What the connections carried since the last minute's flush, while
         // the tunnel still holds them.
         meow_common::traffic_ledger::flush();
-        // Ends the tun2socks UDP reply readers now rather than at their next
-        // idle check.
+        state.tunnel.statistics().close_all_connections();
         state.tunnel.close_all_udp_sessions();
+        let route = state.tunnel.route_snapshot();
+        let provider_members = state
+            .proxy_providers
+            .iter()
+            .flat_map(|entry| entry.value().proxies());
+        meow_common::reset_sessions_reachable(
+            route.proxies.values().cloned().chain(provider_members),
+        );
         for handle in state._handles {
             handle.abort();
         }
