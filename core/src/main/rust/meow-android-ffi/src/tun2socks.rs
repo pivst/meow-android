@@ -243,6 +243,8 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(256);
     let (egress_tx, egress_rx) = mpsc::channel::<Vec<u8>>(TUN_EGRESS_CAP);
     let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
+    // Query work is bounded independently of the number of live TCP streams.
+    let tcp_dns_budget = Arc::new(Semaphore::new(64));
     let flow_tasks = Arc::new(FlowTasks::default());
 
     let egress_tx_lwip = egress_tx;
@@ -276,12 +278,9 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 accepted = tcp_listener.next() => {
                     match accepted {
                         Some((stream, local_addr, remote_addr)) => {
-                            if remote_addr.port() == 53 {
-                                drop(stream);
-                                continue;
-                            }
+                            let dns_budget = Arc::clone(&tcp_dns_budget);
                             let handle = tokio::spawn(async move {
-                                dispatch_tcp(stream, local_addr, remote_addr).await;
+                                dispatch_tcp(stream, local_addr, remote_addr, dns_budget).await;
                             });
                             track_flow_task(&flow_tasks_lwip, handle);
                         }
@@ -467,7 +466,12 @@ async fn abort_flow_tasks(flow_tasks: &FlowTasks) {
 // TCP dispatch
 // ---------------------------------------------------------------------------
 
-async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: SocketAddr) {
+async fn dispatch_tcp(
+    stream: lwip::TcpStream,
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+    dns_budget: Arc<Semaphore>,
+) {
     let tunnel = match engine::tunnel() {
         Some(t) => t,
         None => {
@@ -479,6 +483,25 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
         }
     };
 
+    dispatch_tcp_with_tunnel(tunnel, stream, src_addr, dst_addr, dns_budget).await;
+}
+
+async fn dispatch_tcp_with_tunnel(
+    tunnel: meow_tunnel::Tunnel,
+    stream: lwip::TcpStream,
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+    dns_budget: Arc<Semaphore>,
+) {
+    if dst_addr.port() == 53 {
+        let _ = meow_dns::server::serve_tcp_stream(
+            NetstackConn(stream),
+            tunnel.resolver_slot(),
+            dns_budget,
+        )
+        .await;
+        return;
+    }
     tracing::debug!("tun2socks: dispatch {} -> {}", src_addr, dst_addr);
 
     let mut metadata = Metadata {
@@ -1682,6 +1705,91 @@ mod tests {
             "not from :80 to :40000"
         );
         assert_eq!(reply[33] & 0x12, 0x12, "not a SYN-ACK");
+    }
+
+    #[test]
+    fn tcp_dns_on_tun_subnet_uses_shared_server() {
+        let _serial = SERIAL.lock();
+        crate::get_runtime().block_on(async {
+            let config = meow_config::load_config_from_str(
+                "hosts:\n  meow-test.invalid: 10.1.2.3\ndns:\n  enable: true\n  nameserver: []\n",
+            )
+            .await
+            .unwrap();
+            let tunnel = meow_tunnel::Tunnel::new(config.dns.resolver);
+            let (stack, mut listener, udp) = lwip::NetStack::with_mtu(1500).unwrap();
+            let mut done = stack.core_done();
+            let (mut input, mut output) = stack.split();
+            let frame = |seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+                let mut packet = tcp_syn();
+                packet[16..20].copy_from_slice(&[172, 19, 0, 1]);
+                packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+                packet[24..28].copy_from_slice(&seq.to_be_bytes());
+                packet[28..32].copy_from_slice(&ack.to_be_bytes());
+                packet[33] = flags;
+                packet[10..12].fill(0);
+                packet[36..38].fill(0);
+                packet.extend_from_slice(payload);
+                let length = packet.len() as u16;
+                packet[2..4].copy_from_slice(&length.to_be_bytes());
+                let checksum = ipv4_header_checksum(&packet[..20]);
+                packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+                let mut pseudo = packet[12..20].to_vec();
+                pseudo.extend_from_slice(&[0, 6]);
+                pseudo.extend_from_slice(&(length - 20).to_be_bytes());
+                pseudo.extend_from_slice(&packet[20..]);
+                packet[36..38].copy_from_slice(&ipv4_header_checksum(&pseudo).to_be_bytes());
+                packet
+            };
+            input.send(frame(1, 0, 2, &[])).await.unwrap();
+            let syn_ack = tokio::time::timeout(Duration::from_secs(3), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(syn_ack[33] & 0x12, 0x12);
+            let ack = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap()) + 1;
+            input.send(frame(2, ack, 0x10, &[])).await.unwrap();
+            let (stream, src, dst) = tokio::time::timeout(Duration::from_secs(3), listener.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(dst, "172.19.0.1:53".parse().unwrap());
+            let task = tokio::spawn(dispatch_tcp_with_tunnel(
+                tunnel,
+                stream,
+                src,
+                dst,
+                Arc::new(Semaphore::new(64)),
+            ));
+            let query = dns_query("meow-test.invalid", 1);
+            let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&query);
+            input.send(frame(2, ack, 0x18, &framed)).await.unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut answer = Vec::new();
+                loop {
+                    let packet = output.next().await.unwrap().unwrap();
+                    let ihl = usize::from(packet[0] & 15) * 4;
+                    let start = ihl + usize::from(packet[ihl + 12] >> 4) * 4;
+                    answer.extend_from_slice(&packet[start..]);
+                    if answer.len() >= 2
+                        && answer.len()
+                            >= 2 + usize::from(u16::from_be_bytes([answer[0], answer[1]]))
+                    {
+                        return answer;
+                    }
+                }
+            })
+            .await;
+            task.abort();
+            let _ = task.await;
+            drop((input, output, listener, udp));
+            done.wait_for(|done| *done).await.unwrap();
+            let response = response.expect("TCP DNS answer through real lwIP stream");
+            assert_eq!(&response[2..4], &query[..2]);
+            assert_eq!(&response[response.len() - 4..], &[10, 1, 2, 3]);
+        });
     }
 
     /// An IPv4 UDP packet from 172.19.0.1:40001 to the VPN's DNS address,
