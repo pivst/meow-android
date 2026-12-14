@@ -206,7 +206,14 @@ internal fun StatusCard(
                     color = colors.mutedText,
                 )
             }
-            if (state.isBusy) {
+            if (state.state == BaseService.State.Connecting) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    TextButton(onClick = { onToggle(false) }, modifier = Modifier.testTag("vpn_cancel")) {
+                        Text(stringResource(R.string.common_cancel))
+                    }
+                }
+            } else if (state.state == BaseService.State.Stopping) {
                 CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
             } else {
                 val toggleLabel = stringResource(R.string.home_vpn_toggle)
