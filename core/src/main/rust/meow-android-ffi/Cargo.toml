@@ -31,13 +31,13 @@ missing_const_for_thread_local = "allow"
 # uTLS fingerprints built in; hysteria2's quiche links the same copy).
 # boring-sys vendors BoringSSL (~few MB per ABI, needs cmake + NDK C++ at
 # build time).
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1" }
-meow-api = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1" }
-meow-common = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1", features = ["logbook", "traffic-ledger"] }
-meow-transport = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1", features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp", "reality"] }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", tag = "v0.31.1", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "public-suffix"] }
+meow-tunnel = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
+meow-config = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"] }
+meow-dns = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
+meow-api = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
+meow-common = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["logbook", "traffic-ledger"] }
+meow-transport = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp", "reality"] }
+meow-proxy = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "public-suffix"] }
 
 # Explicit pin (transitive through meow-tunnel; surfaced here because
 # engine startup builds DashMap<String, Arc<ProxyProvider>> for ApiServer::new
@@ -76,7 +76,7 @@ anyhow = "1"
 nix = { version = "0.29", features = ["fs"] }
 
 # tun2socks
-lwip = "0.3"
+lwip = { package = "meow-lwip", git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["libc-malloc"] }
 
 # Persistent DNS answer cache (single-writer KV at $HOME_DIR/doh-cache.redb;
 # filename retained for backward compatibility).
@@ -91,29 +91,6 @@ jni = "0.21"
 # Use v2 to avoid the v3.3 thread initialization crash when Android reloads
 # the configuration from a worker thread (microsoft/mimalloc#1288).
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
-
-# Patched lwip: upstream 0.3.15's `Stream::poll_next` impls
-# (TcpListenerImpl / NetStackImpl / UdpSocket) mutate shared state
-# (queue/rx/waker) WITHOUT holding LWIP_MUTEX, while the lwIP callbacks
-# (tcp_accept_cb / output / udp_recv_cb) mutate the same state under the
-# lock. On a multi-worker runtime this can race: a concurrent VecDeque realloc
-# in TcpListenerImpl::queue can corrupt Box<TcpStreamImpl> ownership and hand
-# out a stream whose mpsc Receiver is freed -> SIGSEGV (use-after-free) in
-# TcpStreamImpl::poll_read under sustained TCP-flow churn. The fork acquires
-# LWIP_MUTEX at the top of each poll_next.
-#
-# rev 5adf5e24 adds two idle-blackout fixes on top:
-#   1. NetStackImpl::poll_flush returned Poll::Pending without a waker on
-#      pbuf_alloc failure, permanently deadlocking the single task that
-#      drives both stack directions. Now drops the frame (IP is lossy).
-#   2. TcpStreamImpl::drop leaked TX-half-closed pcbs in FIN_WAIT_1/2
-#      forever (TF_RXCLOSED unset -> lwIP slowtmr never reaps them); now
-#      tcp_close()s so the 20 s FIN_WAIT_2 timeout applies.
-#
-# Matches ../meow-ios/core/rust/meow-ios-ffi. Drop this patch once the fixes
-# land in an upstream lwip release.
-[patch.crates-io]
-lwip = { git = "https://github.com/madeye/lwip", rev = "dab00c540cf0606fee14ddd99cfa6ec79d33681d" }
 
 [dev-dependencies]
 async-trait = "0.1"
