@@ -55,9 +55,10 @@ object BaseService {
             }
         @Volatile var meowInstance: MeowInstance? = null
         var notification: ServiceNotification? = null
-        var closeReceiverRegistered = false
+        var closeReceiver: android.content.BroadcastReceiver? = null
         val binder = Binder(this)
         var connectingJob: Job? = null
+        internal val stopGate = StopGate()
         private val wifiModesDelegate = lazy {
             WifiModesRuntime((service as Context).applicationContext, binder::wifiModeChanged)
         }
@@ -73,14 +74,21 @@ object BaseService {
          */
         var reloadPending = false
 
-        val closeReceiver = object : android.content.BroadcastReceiver() {
+        fun newCloseReceiver() = object : android.content.BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                if (this !== closeReceiver || stopGate.retired) return
                 when (intent?.action) {
                     Intent.ACTION_SHUTDOWN -> {}
                     Action.RELOAD -> service.reloadIfChanged()
                     else -> service.stopRunner()
                 }
             }
+        }
+
+        fun unregisterCloseReceiver() {
+            val receiver = closeReceiver ?: return
+            closeReceiver = null
+            (service as Context).unregisterReceiver(receiver)
         }
 
         fun changeState(s: State, msg: String? = null) {
@@ -292,19 +300,21 @@ object BaseService {
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
+            val data = data
             if (data.state == State.Stopping) return
-            data.changeState(State.Stopping)
-            if (restart) data.notification?.showConnecting()
+            // onRevoke may run on Binder while Main is blocked in native code.
+            // Arm before dispatch. Only :vpn owns this engine and its TUN.
+            val deadline = data.stopGate.arm(30_000L) {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            } ?: return
             GlobalScope.launch(Dispatchers.Main.immediate) {
+                data.changeState(State.Stopping)
+                if (restart) data.notification?.showConnecting()
                 data.connectingJob?.cancelAndJoin()
                 this@Interface as Service
                 coroutineScope {
                     killProcesses(this)
-                    val data = data
-                    if (data.closeReceiverRegistered) {
-                        unregisterReceiver(data.closeReceiver)
-                        data.closeReceiverRegistered = false
-                    }
+                    data.unregisterCloseReceiver()
                 }
                 // A restart keeps the notification, and so the foreground:
                 // dropping it would flash it away and leave the next start to
@@ -314,12 +324,15 @@ object BaseService {
                 // arriving meanwhile is answered with this notification (see
                 // onStartCommand) and then ignored, so it must still be
                 // removed. Nothing suspends from here to Stopped.
-                if (!restart) {
+                if (!restart || data.stopGate.retired) {
                     data.notification?.destroy()
                     data.notification = null
                 }
+                if (!data.stopGate.finish(deadline)) return@launch
                 data.changeState(State.Stopped, msg)
-                if (restart) startRunner() else stopSelf()
+                if (!data.stopGate.retired) {
+                    if (restart) startRunner() else stopSelf()
+                }
             }
         }
 
@@ -327,6 +340,7 @@ object BaseService {
 
         fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
             val data = data
+            if (data.stopGate.retired) return Service.START_NOT_STICKY
             // Starts arrive through startForegroundService (see
             // VpnService.start), whose watchdog kills :vpn unless
             // startForeground() follows within seconds — so answer it before
@@ -337,14 +351,14 @@ object BaseService {
             val notification = data.notification
                 ?: createNotification().also { data.notification = it }
             notification.startForeground()
-            if (data.state != State.Stopped) return Service.START_NOT_STICKY
+            if (data.state != State.Stopped || data.stopGate.armed) return Service.START_NOT_STICKY
             // Every real start carries an intent: VpnService.start's, or the
             // system's always-on one. A null intent is the system re-creating
             // :vpn after its process died, which it does despite
             // START_NOT_STICKY while the UI is still bound. Connecting on it
             // would turn a VPN the user just stopped back on whenever the stop
             // is what killed :vpn, so it only takes the notification down.
-            if (intent == null) {
+            if (intent == null || !data.stopGate.claim()) {
                 notification.destroy()
                 data.notification = null
                 (this as Service).stopSelf(startId)
@@ -361,13 +375,14 @@ object BaseService {
 
             data.meowInstance = MeowInstance(profile, data.wifiModes)
 
-            if (!data.closeReceiverRegistered) {
-                ContextCompat.registerReceiver(this, data.closeReceiver, IntentFilter().apply {
+            if (data.closeReceiver == null) {
+                val receiver = data.newCloseReceiver()
+                ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
                     addAction(Action.RELOAD)
                     addAction(Intent.ACTION_SHUTDOWN)
                     addAction(Action.CLOSE)
                 }, ContextCompat.RECEIVER_NOT_EXPORTED)
-                data.closeReceiverRegistered = true
+                data.closeReceiver = receiver
             }
 
             data.changeState(State.Connecting)

@@ -243,6 +243,9 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     }
 
     override fun onDestroy() {
+        val ownsEngine = data.stopGate.retire()
+        if (ownsEngine) stopRunner()
+        data.unregisterCloseReceiver()
         super.onDestroy()
         data.closeWifiModes()
         data.binder.close()
