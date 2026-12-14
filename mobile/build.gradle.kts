@@ -39,6 +39,15 @@ android {
 
     defaultConfig {
         applicationId = "io.github.madeye.meow"
+        // Dependency AARs also contain native libraries. Keep their packaged
+        // ABIs aligned with the requested Rust engine instead of advertising
+        // architectures that have no libmeow_android_ffi.so.
+        findProperty("TARGET_ABI")?.toString()?.let { target ->
+            val abi = mapOf("arm" to "armeabi-v7a", "arm64" to "arm64-v8a",
+                "x86" to "x86", "x86_64" to "x86_64")[target]
+                ?: error("Unsupported TARGET_ABI: $target")
+            ndk.abiFilters += abi
+        }
     }
 
     // Only the locales the app translates. Without this, AndroidX drags in ~70
