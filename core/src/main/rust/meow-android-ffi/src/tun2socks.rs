@@ -379,10 +379,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
             loop {
                 let n = unsafe { libc::read(fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
                 if n <= 0 {
-                    // EAGAIN: drained. Any other failure also waits for the
-                    // next packet rather than retrying at once, which would
-                    // spin.
-                    ready.clear_ready();
+                    finish_tun_read(&mut ready, (n < 0).then(io::Error::last_os_error));
                     break;
                 }
                 let n = n as usize;
@@ -441,6 +438,19 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
 
     logging::bridge_log("tun2socks: exiting");
     Ok(())
+}
+
+fn finish_tun_read(
+    ready: &mut tokio::io::unix::AsyncFdReadyGuard<'_, RawFd>,
+    error: Option<io::Error>,
+) {
+    if error.is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+        // No packet was consumed. Keep the current edge and let the outer
+        // select recheck stop before retrying a possibly repeated interrupt.
+        ready.retain_ready();
+    } else {
+        ready.clear_ready();
+    }
 }
 
 async fn send_ingress(

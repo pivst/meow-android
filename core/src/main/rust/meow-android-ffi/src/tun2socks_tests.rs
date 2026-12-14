@@ -70,6 +70,28 @@ async fn recv(fd: &AsyncFd<RawFd>) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn interrupted_tun_read_keeps_the_queued_packet_ready() {
+    let (left, right) = pair();
+    // SAFETY: left stays open and unchanged until after registration drops.
+    let fd = unsafe { AsyncFd::register(left.as_raw_fd()).unwrap() };
+    let packet = b"queued";
+    // SAFETY: right is open and packet is valid for the entire write.
+    let n = unsafe { libc::write(right.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+    assert_eq!(n, packet.len() as isize);
+    {
+        let mut ready = timeout(Duration::from_secs(1), fd.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        // Inject an interrupt before the first read. No second packet will
+        // arrive to generate another readable edge.
+        finish_tun_read(&mut ready, Some(io::ErrorKind::Interrupted.into()));
+    }
+    let data = timeout(Duration::from_secs(1), recv(&fd)).await.unwrap();
+    assert_eq!(data, packet);
+}
+
+#[tokio::test]
 async fn blocked_writer_bounds_producers_and_resumes_whole_packets_once() {
     let (left, right) = pressure_pair();
     // SAFETY: left owns the unchanged open fd until after the writer joins.
