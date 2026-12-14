@@ -390,6 +390,8 @@ object BaseService {
                 try {
                     preInit()
                     startProcesses()
+                    ensureActive()
+                    if (data.state != State.Connecting || data.stopGate.armed) return@launch
                     data.changeState(State.Connected)
                     if (data.reloadPending) {
                         data.reloadPending = false
