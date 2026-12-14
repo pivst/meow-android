@@ -76,11 +76,11 @@ pub(crate) fn udp_queue_drops() -> [u64; 4] {
         .map(|count| count.load(Ordering::Relaxed))
 }
 
-const UDP_FLOW_QUEUE_CAP: usize = 64;
-// Allow 64 full queues of ordinary MTU-sized datagrams across the TUN.
-// Charge the first packet too, including for tiny or empty datagrams.
+// Keep two 64-packet bursts behind a pending write. The shared budget
+// covers the in-flight packet too, including tiny or empty datagrams.
+const UDP_FLOW_QUEUE_CAP: usize = 128;
 const UDP_MIN_CHARGE: usize = 2048;
-const UDP_QUEUE_BYTES: usize = 64 * UDP_FLOW_QUEUE_CAP * UDP_MIN_CHARGE;
+const UDP_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const UDP_SETUP_CAP: usize = 256;
 
 struct PendingDatagram {
@@ -1714,6 +1714,126 @@ mod tests {
         proxies.insert("DIRECT".into(), direct);
         tunnel.update_proxies(proxies, route.dialer_registry.clone());
         (dials, release)
+    }
+
+    struct HeldUdpWrite {
+        seen: mpsc::UnboundedSender<u8>,
+        permits: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for HeldUdpWrite {
+        async fn read_packet(&self, _: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            unreachable!("this test drives only the UDP writer")
+        }
+
+        async fn write_packet(&self, buf: &[u8], _: &SocketAddr) -> meow_common::Result<usize> {
+            assert_eq!(buf.len(), 1200);
+            self.seen.send(buf[0]).unwrap();
+            self.permits.acquire().await.unwrap().forget();
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok("127.0.0.1:40000".parse().unwrap())
+        }
+
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn udp_two_bursts_behind_a_pending_write_stay_bounded_and_ordered() {
+        let _serial = SERIAL.lock();
+        let _tun = UdpTun::start();
+        let tunnel = engine::tunnel().unwrap();
+        crate::get_runtime().block_on(async {
+            let (seen, mut writes) = mpsc::unbounded_channel();
+            let permits = Arc::new(Semaphore::new(0));
+            let session = Arc::new(UdpSession::new(
+                Box::new(HeldUdpWrite {
+                    seen,
+                    permits: permits.clone(),
+                }),
+                Arc::from("test"),
+            ));
+            let key = (
+                "172.19.0.2:40000".parse().unwrap(),
+                "127.0.0.1:12345".parse().unwrap(),
+            );
+            tunnel.inner().nat_table.insert(key, session.clone());
+            let (_alive, closed) = watch::channel(());
+            let reader = ReplyReader {
+                session,
+                target: key.1,
+                retire: Arc::new(Notify::new()),
+                closed,
+            };
+            let (reply_tx, _replies) = mpsc::channel(1);
+            let udp = Arc::new(UdpDispatch {
+                queues: Mutex::new(HashMap::new()),
+                budget: Arc::new(Semaphore::new(UDP_QUEUE_BYTES)),
+                setups: Semaphore::new(UDP_SETUP_CAP),
+                reply_tx,
+                reply_readers: Arc::new(Mutex::new(HashMap::from([(key, reader)]))),
+                reply_tasks: FlowTasks::default(),
+            });
+            let tasks = FlowTasks::default();
+            let send = |id| udp.enqueue(key, vec![id; 1200], &tasks);
+            let full = FLOW_DROPS.load(Ordering::Relaxed);
+            let over = BUDGET_DROPS.load(Ordering::Relaxed);
+            let limit = Duration::from_secs(3);
+            assert_eq!(UDP_QUEUE_BYTES, 8 * 1024 * 1024);
+            send(0);
+            assert_eq!(
+                tokio::time::timeout(limit, writes.recv()).await.unwrap(),
+                Some(0)
+            );
+            // The worker holds packet 0 and cannot drain either burst yet.
+            for id in 1..=128 {
+                send(id);
+            }
+            assert_eq!(FLOW_DROPS.load(Ordering::Relaxed), full);
+            send(129);
+            assert_eq!(FLOW_DROPS.load(Ordering::Relaxed), full + 1);
+            let remaining = UDP_QUEUE_BYTES - 129 * UDP_MIN_CHARGE;
+            assert_eq!(udp.budget.available_permits(), remaining);
+            // Simulate other flows consuming the rest of the global quota.
+            let other = udp.budget.try_acquire_many(remaining as u32).unwrap();
+            send(130);
+            assert_eq!(BUDGET_DROPS.load(Ordering::Relaxed), over + 1);
+            assert_eq!(FLOW_DROPS.load(Ordering::Relaxed), full + 1);
+            drop(other);
+
+            // Complete writes 0..127. Hold 128 while flushing another burst.
+            permits.add_permits(128);
+            tokio::time::timeout(limit, async {
+                for id in 1..=128 {
+                    assert_eq!(writes.recv().await, Some(id));
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                udp.budget.available_permits(),
+                UDP_QUEUE_BYTES - UDP_MIN_CHARGE
+            );
+            for id in 131..=194 {
+                send(id);
+            }
+            assert_eq!(
+                udp.budget.available_permits(),
+                UDP_QUEUE_BYTES - 65 * UDP_MIN_CHARGE
+            );
+            tunnel.close_all_udp_sessions();
+            let worker = tasks.lock().pop().unwrap();
+            tokio::time::timeout(limit, worker).await.unwrap().unwrap();
+            assert!(tasks.lock().is_empty());
+            assert!(udp.queues.lock().is_empty());
+            assert!(writes.try_recv().is_err());
+            assert_eq!(udp.budget.available_permits(), UDP_QUEUE_BYTES);
+        });
     }
 
     #[test]
