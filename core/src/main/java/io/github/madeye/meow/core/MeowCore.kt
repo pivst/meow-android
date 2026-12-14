@@ -27,7 +27,7 @@ object MeowCore {
 
     external fun nativeEngineSession(): Long
     external fun nativeEngineMode(): String?
-    external fun nativeSetSessionMode(session: Long, mode: String): Boolean
+    external fun nativeSetWifiMode(session: Long, mode: String, network: Long, servers: String): Boolean
 
     /** The running engine's API secret; empty when it is stopped or has none. */
     external fun nativeApiSecret(): String?
@@ -37,6 +37,8 @@ object MeowCore {
      */
     external fun nativeTunIpv6(): Boolean
     external fun nativeStopEngine()
+    external fun nativeInstallVpnProtector(vpnService: Any): Boolean
+    external fun nativeClearVpnProtector()
     external fun nativeStartTun2Socks(vpnService: Any, fd: Int, dnsPort: Int): Int
     external fun nativeIsRunning(): Boolean
     external fun nativeGetUploadTraffic(): Long

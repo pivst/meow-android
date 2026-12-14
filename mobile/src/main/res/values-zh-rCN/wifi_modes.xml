@@ -40,4 +40,8 @@
     <string name="wifi_using_default">%1$s · 使用默认模式（%2$s）</string>
     <string name="wifi_follow_profile">跟随配置文件</string>
     <string name="wifi_not_now">暂不</string>
+    <string name="wifi_dns_switch">使用此网络的 DNS</string>
+    <string name="wifi_dns_subtitle">使用此网络的 DNS 服务器解析应用和直连目标。</string>
+    <string name="wifi_dns_row">使用此网络的 DNS</string>
+    <string name="wifi_dns_private">Wi-Fi DNS 使用明文查询，Android 私人 DNS（%1$s）不适用。</string>
 </resources>

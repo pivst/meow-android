@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.content.ContextCompat
 import io.github.madeye.meow.Core
+import io.github.madeye.meow.core.MeowCore
 import io.github.madeye.meow.preference.DataStore
 import io.github.madeye.meow.preference.PerAppConfigStore
 import io.github.madeye.meow.repo.PerAppMode
@@ -23,7 +24,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     companion object {
         private const val VPN_MTU = 1500
         private const val PRIVATE_VLAN4_CLIENT = "172.19.0.1"
-        private const val PRIVATE_VLAN4_ROUTER = "172.19.0.2"
+        internal const val VPN_DNS_SERVER = "172.19.0.2"
         private const val PRIVATE_VLAN6_CLIENT = "fdfe:dcba:9876::1"
         private const val PRIVATE_VLAN6_ROUTER = "fdfe:dcba:9876::2"
 
@@ -69,7 +70,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         ServiceNotification(this, "service-vpn")
 
     private var conn: ParcelFileDescriptor? = null
-    private var active = false
+    private var protectorInstalled = false
     private var metered = false
     private var networkChanges: NetworkChangeRecorder? = null
     /** Keeps the declared underlying network current, below API 29 only. */
@@ -87,10 +88,19 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         underlying = null
         networkChanges?.stop()
         networkChanges = null
-        super.killProcesses(scope)
-        active = false
-        conn?.close()
-        conn = null
+        try {
+            super.killProcesses(scope)
+        } finally {
+            try {
+                conn?.close()
+            } finally {
+                conn = null
+                if (protectorInstalled) {
+                    MeowCore.nativeClearVpnProtector()
+                    protectorInstalled = false
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
@@ -101,6 +111,11 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     }
 
     override suspend fun startProcesses() {
+        // Protect background engine dials before establish starts routing our UID.
+        if (!MeowCore.nativeInstallVpnProtector(this)) {
+            throw IllegalStateException("Socket protection: ${MeowCore.nativeGetLastError()}")
+        }
+        protectorInstalled = true
         val configDir = File(Core.deviceStorage.noBackupFilesDir, "meow")
         configDir.mkdirs()
         data.meowInstance!!.start(configDir, this)
@@ -153,7 +168,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
             .setSession("Meow VPN")
             .setMtu(VPN_MTU)
             .addAddress(PRIVATE_VLAN4_CLIENT, 30)
-            .addDnsServer(PRIVATE_VLAN4_ROUTER)
+            .addDnsServer(VPN_DNS_SERVER)
             .addRoute("0.0.0.0", 0)
         // `ipv6: false` keeps IPv6 off the VPN, as mihomo drops its TUN's IPv6
         // address. With no IPv6 address or route, Android blocks the family
@@ -211,7 +226,6 @@ class VpnService : BaseVpnService(), BaseService.Interface {
                 Timber.w("VpnService: unknown per-app mode '$perAppMode'; routing all apps")
         }
 
-        active = true
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(metered)
 
         val conn = builder.establish() ?: throw NullConnectionException()

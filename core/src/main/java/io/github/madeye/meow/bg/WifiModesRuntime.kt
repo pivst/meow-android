@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.location.LocationManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import androidx.core.content.ContextCompat
 import io.github.madeye.meow.Core
 import io.github.madeye.meow.api.RouteMode
@@ -17,12 +18,21 @@ import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.preference.WifiModeState
 import io.github.madeye.meow.preference.WifiModeStore
 import java.io.IOException
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+
+internal fun usableWifiDnsServer(address: InetAddress): Boolean {
+    // Normalize IPv4-mapped IPv6 before comparing against the VPN's advertised DNS.
+    val ip = InetAddress.getByAddress(address.address)
+    return !ip.isAnyLocalAddress && !ip.isLoopbackAddress && !ip.isMulticastAddress
+        && ip.hostAddress != VpnService.VPN_DNS_SERVER
+}
 
 /**
  * The bound service owns the physical observer and persistent writes. Network deliveries,
@@ -109,6 +119,7 @@ internal class WifiModesRuntime(
     suspend fun detach(id: Long) {
         submit(Unit) {
             if (session?.id == id) {
+                MeowCore.nativeSetWifiMode(id, "", 0L, "")
                 session = null
                 applied = null
                 controller.newVisit()
@@ -162,10 +173,34 @@ internal class WifiModesRuntime(
         controller.network(if (allowed) latestIdentity else latestIdentity.copy(name = null), physical?.generation ?: 0L)
         val desired = controller.state(defaultMode(), access)
         val running = session
-        val success = running == null || desired.mode == applied ||
-            MeowCore.nativeSetSessionMode(running.id, desired.mode.wire)
+        val network = physical?.network
+        val handle = desired.dnsHandle(Build.VERSION.SDK_INT, network?.networkHandle ?: 0L)
+        val servers = if (handle == 0L) emptyList() else physical?.links
+            ?.let { link ->
+                link.dnsServers.mapNotNull { address ->
+                    if (!usableWifiDnsServer(address)) return@mapNotNull null
+                    val host = address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+                    if (address is Inet6Address) {
+                        val scope = address.scopeId.takeIf { it != 0 }
+                            ?: if (address.isLinkLocalAddress) {
+                                link.interfaceName?.let { name ->
+                                    runCatching { java.net.NetworkInterface.getByName(name)?.index?.takeIf { it > 0 } }.getOrNull()
+                                } ?: return@mapNotNull null
+                            } else 0
+                        if (scope == 0) "[${host}]:53" else "[${host}%${scope}]:53"
+                    } else "$host:53"
+                }
+            }.orEmpty()
+        // An empty list keeps profile DNS until LinkProperties supplies a server.
+        val mode = if (desired.mode == applied) "" else desired.mode.wire
+        val success = running == null ||
+            MeowCore.nativeSetWifiMode(running.id, mode, handle, servers.joinToString(","))
         if (success && running != null) applied = desired.mode
+        val provider = if (Build.VERSION.SDK_INT >= 29) {
+            physical?.links?.privateDnsServerName
+        } else null
         val state = desired.copy(
+            privateDnsProvider = provider,
             mode = if (success) desired.mode else applied ?: desired.defaultMode,
             followsProfile = savedDefault == null,
             engineRunning = running != null,

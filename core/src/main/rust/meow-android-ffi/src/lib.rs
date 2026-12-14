@@ -102,7 +102,6 @@ pub(crate) static ENGINE: Mutex<Option<EngineState>> = Mutex::new(None);
 pub(crate) static HOME_DIR: Mutex<Option<String>> = Mutex::new(None);
 // Overwritten on every engine start (and cleared on stop) so tun2socks' DNS
 // intercept always queries the current session's resolver, not the first one.
-pub(crate) static DNS_RESOLVER: RwLock<Option<Arc<meow_dns::Resolver>>> = RwLock::new(None);
 
 // ---------------------------------------------------------------------------
 // Thread-local error message
@@ -355,8 +354,6 @@ async fn start_engine_async(
             config.dns.proxy_resolver.clone(),
         ),
     ));
-
-    *DNS_RESOLVER.write() = Some(config.dns.resolver.clone());
 
     // Same startup order as meow-app's `run`: share the config's resolver
     // slot, install the provider dialer registry before the first
@@ -615,39 +612,74 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeEngineMode
         .map_or(std::ptr::null_mut(), |mode| mode.into_raw())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetSessionMode(
-    mut env: JNIEnv,
-    _class: JClass,
-    session: jlong,
-    raw_mode: JString,
-) -> jboolean {
-    let Ok(raw) = env.get_string(&raw_mode) else {
-        return JNI_FALSE;
-    };
-    let raw: String = raw.into();
-    let Ok(mode) = raw.parse::<TunnelMode>() else {
-        return JNI_FALSE;
-    };
-    set_session_mode(session as u64, mode) as jboolean
-}
-
-fn set_session_mode(session: u64, mode: TunnelMode) -> bool {
+fn set_wifi_mode(
+    session: u64,
+    mode: Option<TunnelMode>,
+    network: u64,
+    servers: Vec<std::net::SocketAddr>,
+) -> bool {
     get_runtime().block_on(async {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let engine = ENGINE.lock();
         let Some(state) = engine.as_ref().filter(|state| state.session_id == session) else {
             return false;
         };
+        let mode = mode.unwrap_or_else(|| state.tunnel.mode());
+        let wifi = (mode == TunnelMode::Direct && network != 0 && !servers.is_empty())
+            .then_some((network, servers));
+        // Restore profile DNS before leaving Direct. Publish Wi-Fi DNS only
+        // after entering Direct, so it can never serve a newly selected Rule mode.
+        if wifi.is_none() {
+            state.live_dns.set_wifi(&state.tunnel, None);
+        }
         if state.tunnel.mode() != mode {
             state.tunnel.set_mode(mode);
             state.raw_config.write().mode = Some(mode.to_string());
-            // The statistics table tracks TCP. UDP keeps its own route until flushed.
             state.tunnel.statistics().close_all_connections();
             state.tunnel.close_all_udp_sessions();
         }
+        if let Some(wifi) = wifi {
+            state.live_dns.set_wifi(&state.tunnel, Some(wifi));
+        }
         true
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMode(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    raw_mode: JString,
+    network: jlong,
+    raw_servers: JString,
+) -> jboolean {
+    let Ok(raw_mode) = env.get_string(&raw_mode) else {
+        return JNI_FALSE;
+    };
+    let raw_mode: String = raw_mode.into();
+    let mode = if raw_mode.is_empty() {
+        None // Session detachment clears DNS without changing the saved mode.
+    } else {
+        let Ok(mode) = raw_mode.parse::<TunnelMode>() else {
+            return JNI_FALSE;
+        };
+        Some(mode)
+    };
+    let Ok(raw_servers) = env.get_string(&raw_servers) else {
+        return JNI_FALSE;
+    };
+    let raw_servers: String = raw_servers.into();
+    let mut servers = Vec::new();
+    for server in raw_servers.split(',').filter(|server| !server.is_empty()) {
+        let Ok(address) = server.parse() else {
+            return JNI_FALSE;
+        };
+        if !servers.contains(&address) {
+            servers.push(address);
+        }
+    }
+    set_wifi_mode(session as u64, mode, network as u64, servers) as jboolean
 }
 
 /// Empty means "keep the config's `mode:`". An unknown value is logged and
@@ -678,12 +710,10 @@ fn stop_engine() {
     // stopped engine's proxies until its own budget ran out.
     probe::cancel_all();
     tun2socks::stop();
-    protect::clear();
     owner::clear();
     let mut engine = ENGINE.lock();
     // Under the lock: a start or a DNS switch (`live_dns`) still running
     // would otherwise install its resolver after this.
-    *DNS_RESOLVER.write() = None;
     if let Some(state) = engine.take() {
         // What the connections carried since the last minute's flush, while
         // the tunnel still holds them.
@@ -706,6 +736,30 @@ fn stop_engine() {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeInstallVpnProtector(
+    env: JNIEnv,
+    _class: JClass,
+    service: JObject,
+) -> jboolean {
+    match protect::install(&env, &service) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            logging::bridge_log(&format!("protect: install failed: {e}"));
+            set_error(e.to_string());
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeClearVpnProtector(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    protect::clear();
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeStartTun2Socks(
     mut env: JNIEnv,
     _class: JClass,
@@ -723,10 +777,6 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeStartTun2S
         return -1;
     }
 
-    // Install the global SocketProtector — every outbound TCP/UDP fd
-    // meow-rs opens (proxy adapters + the DNS resolver's default
-    // SocketFactory) will fire VpnService.protect() before connect/bind.
-    protect::install(&env, &vpn_service);
     // Lets tun2socks tag each connection with the app that opened it.
     owner::install(&mut env, &vpn_service);
 

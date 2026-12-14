@@ -94,7 +94,13 @@ internal class WifiModeController(
                 if (command.action == Action.Add && rule != null) return Result.Duplicate
                 if (command.action == Action.Edit && rule == null) return Result.Stale
                 val mode = command.mode ?: return Result.Failed
-                put(rule?.copy(mode = mode.wire) ?: WifiModeRule(ssid, mode.wire))
+                val dns = when (command.dns) {
+                    null -> rule?.dns ?: "profile"
+                    "profile" -> "profile"
+                    "wifi" -> if (mode == RouteMode.Direct) "wifi" else return Result.Failed
+                    else -> return Result.Failed
+                }
+                put(WifiModeRule(ssid, mode.wire, dns))
                 if (identity.name == ssid) clearOverride()
             }
             Action.Forget -> {

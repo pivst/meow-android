@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use std::net::SocketAddr;
 
 /// Held by every test that touches the process-wide engine state: the
-/// tun2socks session, `ENGINE`, `HOME_DIR`, `DNS_RESOLVER` and the
+/// tun2socks session, `ENGINE`, `HOME_DIR`, the DNS network handle and the
 /// installed logbook.
 pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -66,4 +66,34 @@ pub(crate) fn dns_query(name: &str, qtype: u16) -> Vec<u8> {
 /// Whether a DNS reply carries [`PROFILE_TXT`].
 pub(crate) fn from_the_profile_nameserver(reply: &[u8]) -> bool {
     reply.windows(PROFILE_TXT.len()).any(|w| w == PROFILE_TXT)
+}
+
+use crate::engine::DnsUpstreams;
+
+/// Starts an engine on `profile`, run from a fresh home dir that the
+/// returned guard removes along with the engine.
+pub(crate) fn start(profile: &str, upstreams: DnsUpstreams, name: &str) -> impl Drop {
+    struct Running(std::path::PathBuf);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            crate::stop_engine();
+            *crate::HOME_DIR.lock() = None;
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // `<dir>/meow`, as the app's `no_backup/meow`: the engine takes the
+    // parent for `XDG_CONFIG_HOME`, and keeps its logbook under the home.
+    let dir = std::env::temp_dir().join(format!("meow-{name}-{}", std::process::id()));
+    let home = dir.join("meow");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), profile).unwrap();
+    *crate::HOME_DIR.lock() = Some(home.to_str().unwrap().to_string());
+    let running = Running(dir);
+    assert_eq!(
+        crate::start_engine(None, None, None, upstreams),
+        0,
+        "{}",
+        crate::get_error()
+    );
+    running
 }

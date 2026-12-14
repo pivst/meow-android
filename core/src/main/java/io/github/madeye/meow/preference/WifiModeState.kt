@@ -18,7 +18,13 @@ data class WifiModeState(
     val followsProfile: Boolean = true,
     val engineRunning: Boolean = false,
     val modeApplied: Boolean = true,
+    val privateDnsProvider: String? = null,
 ) {
+    fun dnsHandle(api: Int, handle: Long): Long =
+        if (api >= 29 && config.enabled && wifi && mode == RouteMode.Direct && remembered?.usesWifiDns == true) handle else 0L
+
+    fun privateDnsNote(api: Int): String? = privateDnsProvider?.takeIf { api >= 29 && it.isNotBlank() }
+
     /** A saved rule stays editable even if automatic switching is off. */
     val remembered: WifiModeRule? get() = config.find(ssid)
 }
@@ -31,6 +37,7 @@ data class WifiModeCommand(
     val visit: String? = null,
     val undoId: Long = 0,
     val enabled: Boolean = false,
+    val dns: String? = null,
 ) {
     enum class Action { Refresh, Select, Undo, Remember, SetDefault, Enable, Add, Edit, Forget }
     enum class Result { Applied, Stale, InvalidName, Duplicate, Failed }

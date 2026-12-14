@@ -1,9 +1,20 @@
 package io.github.madeye.meow.bg
 
+import java.net.Inet6Address
+import java.net.InetAddress
 import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIdentityTest {
+    @Test fun wifiDnsExcludesTheVpnServerIncludingMappedAddresses() {
+        val vpn = InetAddress.getByName(VpnService.VPN_DNS_SERVER)
+        val mapped = ByteArray(10) + byteArrayOf(-1, -1) + vpn.address
+        assertFalse(usableWifiDnsServer(vpn))
+        assertFalse(usableWifiDnsServer(Inet6Address.getByAddress(null, mapped, 0)))
+        assertTrue(usableWifiDnsServer(InetAddress.getByName("172.19.0.53")))
+        assertTrue(usableWifiDnsServer(InetAddress.getByName("fe80::53")))
+    }
+
     @Test fun redactedAndEmptyNamesAreUnknown() {
         for (raw in listOf(null, "", "\"\"", "<unknown ssid>", "\"<unknown ssid>\"")) {
             assertNull(normalizeWifiName(raw))

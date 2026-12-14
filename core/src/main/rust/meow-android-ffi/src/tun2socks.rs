@@ -13,7 +13,6 @@ use crate::logging;
 use crate::owner;
 use futures::{SinkExt, StreamExt};
 use meow_common::{AdapterType, ConnType, Metadata, Network, ProxyConn};
-use meow_dns::DnsServer;
 use meow_tunnel::tunnel::{MatchedRule, TunnelInner, UsingProxy};
 use meow_tunnel::udp::{UdpFlushWatch, UdpSession, DEFAULT_UDP_IDLE};
 use parking_lot::Mutex;
@@ -32,7 +31,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::{info, trace, warn};
+use tracing::{info, warn};
 
 type UdpMsg = (Vec<u8>, SocketAddr, SocketAddr);
 type AnyIpPktFrame = Vec<u8>;
@@ -62,7 +61,6 @@ static TUN2SOCKS_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 const TUN2SOCKS_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 const DNS_BURST_CAP: usize = 256;
-const DNS_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 static DNS_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 const UDP_FLOW_QUEUE_CAP: usize = 64;
@@ -307,15 +305,13 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                                 let reply_tx = udp_lwip.reply_tx.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let work = async {
-                                        let Some(resolver) = crate::DNS_RESOLVER.read().clone() else { return; };
-                                        match DnsServer::handle_query(&payload, &resolver).await {
-                                            Ok(response) => { let _ = reply_tx.try_send((response, dst, src)); }
-                                            Err(error) => trace!("tun2socks: DNS query failed: {error}"),
-                                        }
-                                    };
-                                    if tokio::time::timeout(DNS_TASK_TIMEOUT, work).await.is_err() {
-                                        trace!("tun2socks: DNS task exceeded its deadline");
+                                    let Some(tunnel) = engine::tunnel() else { return; };
+                                    let resolver = tunnel.resolver();
+                                    if let Ok(Ok(reply)) = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        meow_dns::DnsServer::handle_query(&payload, &resolver),
+                                    ).await {
+                                        let _ = reply_tx.try_send((reply, dst, src));
                                     }
                                 })
                             };
@@ -2149,22 +2145,25 @@ mod tests {
         pkt
     }
 
-    /// A TXT query — like HTTPS, MX or PTR, not an address — is answered
-    /// through the engine's resolver, so it reaches the nameserver the
-    /// profile names instead of a fixed pool.
+    /// The already-running UDP intercept follows a live resolver publication.
     #[test]
-    fn non_address_queries_use_the_engine_upstreams() {
+    fn udp_dns_follows_the_tunnel_resolver_publication() {
         let _serial = SERIAL.lock();
         let rt = crate::get_runtime();
+        let _engine = crate::test_support::start(
+            "dns:\n  nameserver: ['rcode://refused']\nrules: ['MATCH,DIRECT']\n",
+            engine::DnsUpstreams::Profile,
+            "udp-dns-publication",
+        );
         let nameserver = rt.block_on(txt_nameserver());
-        let profile =
-            format!("dns:\n  nameserver: [\"udp://{nameserver}\"]\nrules: [MATCH,DIRECT]\n");
-        let stripped = engine::strip_and_inject(&profile, engine::DnsUpstreams::Profile).unwrap();
-        let config = rt
-            .block_on(meow_config::load_config_from_str(&stripped))
-            .unwrap();
-        *crate::DNS_RESOLVER.write() = Some(Arc::clone(&config.dns.resolver));
         let fds = start_on_fake_tun();
+        let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        assert!(crate::set_wifi_mode(
+            session,
+            Some(meow_common::TunnelMode::Direct),
+            41,
+            vec![nameserver],
+        ));
         let (_, peer) = fds;
 
         let query = dns_query_packet("meow-test.invalid", 16);
@@ -2184,7 +2183,6 @@ mod tests {
         };
 
         stop_and_close(fds);
-        *crate::DNS_RESOLVER.write() = None;
         assert!(n > 28, "no answer to the TXT query");
         let reply = &reply[..n as usize];
         assert_eq!(

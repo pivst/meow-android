@@ -57,16 +57,14 @@ mod inner {
         }
     }
 
-    pub(super) fn install(env: &jni::JNIEnv, service: &jni::objects::JObject) {
-        match VpnSocketProtector::new(env, service) {
-            Ok(p) => {
-                meow_common::set_socket_protector(Arc::new(p));
-                crate::logging::bridge_log("protect: SocketProtector installed");
-            }
-            Err(e) => {
-                crate::logging::bridge_log(&format!("protect: install failed: {e}"));
-            }
-        }
+    pub(super) fn install(
+        env: &jni::JNIEnv,
+        service: &jni::objects::JObject,
+    ) -> jni::errors::Result<()> {
+        let protector = VpnSocketProtector::new(env, service)?;
+        meow_common::set_socket_protector(Arc::new(protector));
+        crate::logging::bridge_log("protect: SocketProtector installed");
+        Ok(())
     }
 
     pub(super) fn clear() {
@@ -77,17 +75,96 @@ mod inner {
 
 #[cfg(not(target_os = "android"))]
 mod inner {
-    pub(super) fn install(_env: &jni::JNIEnv, _service: &jni::objects::JObject) {}
+    pub(super) fn install(
+        _env: &jni::JNIEnv,
+        _service: &jni::objects::JObject,
+    ) -> jni::errors::Result<()> {
+        Ok(())
+    }
     pub(super) fn clear() {}
 }
 
-/// Install the global protector. Called from `nativeStartTun2Socks` with the
-/// live `VpnService` reference; safe to call again across VPN restarts.
-pub fn install(env: &jni::JNIEnv, service: &jni::objects::JObject) {
-    inner::install(env, service);
+/// Install the global protector before starting the VPN engine.
+pub fn install(env: &jni::JNIEnv, service: &jni::objects::JObject) -> jni::errors::Result<()> {
+    inner::install(env, service)
 }
 
 /// Remove the protector on VPN tear-down.
 pub fn clear() {
     inner::clear();
+}
+
+/// The system nameserver is the only client scoped to this specific physical
+/// network. The service's existing global protection still covers profile
+/// DNS and all other outbounds.
+pub(crate) fn wifi_socket_factory(
+    network: u64,
+) -> Option<std::sync::Arc<dyn meow_dns::SocketFactory>> {
+    #[cfg(target_os = "android")]
+    {
+        Some(std::sync::Arc::new(wifi::NetworkSockets(network)))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = network;
+        None
+    }
+}
+
+#[cfg(target_os = "android")]
+mod wifi {
+    use futures::future::BoxFuture;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::os::fd::{AsRawFd, RawFd};
+    use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn android_setsocknetwork(network: u64, fd: libc::c_int) -> libc::c_int;
+    }
+
+    pub(super) struct NetworkSockets(pub u64);
+
+    impl NetworkSockets {
+        fn bind_network(&self, fd: RawFd) -> io::Result<()> {
+            // SAFETY: fd is a live, unconnected socket owned by the caller.
+            if unsafe { android_setsocknetwork(self.0, fd) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+
+    impl meow_dns::SocketFactory for NetworkSockets {
+        fn bind_udp(&self) -> BoxFuture<'_, io::Result<UdpSocket>> {
+            self.bind_udp_for_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        }
+
+        fn bind_udp_for_peer(&self, peer: IpAddr) -> BoxFuture<'_, io::Result<UdpSocket>> {
+            Box::pin(async move {
+                let socket = meow_common::bind_udp_for_peer(peer).await?;
+                self.bind_network(socket.as_raw_fd())?;
+                Ok(socket)
+            })
+        }
+
+        fn connect_tcp(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+            Box::pin(async move {
+                let socket = if addr.is_ipv4() {
+                    TcpSocket::new_v4()?
+                } else {
+                    TcpSocket::new_v6()?
+                };
+                let fd = socket.as_raw_fd();
+                let protector = meow_common::socket_protector().ok_or_else(|| {
+                    io::Error::other("Wi-Fi DNS socket protection is unavailable")
+                })?;
+                protector.protect(fd)?;
+                self.bind_network(fd)?;
+                socket.connect(addr).await
+            })
+        }
+    }
 }

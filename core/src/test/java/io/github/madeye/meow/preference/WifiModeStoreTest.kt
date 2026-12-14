@@ -7,6 +7,20 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class WifiModeStoreTest {
+    @Test fun wifiDnsRequiresSupportedApiAndCurrentDirectMatch() {
+        val config = WifiModeConfig(true, listOf(WifiModeRule("Home", "direct", "wifi")))
+        val state = WifiModeState(config = config, wifi = true, ssid = "Home", mode = RouteMode.Direct)
+        assertEquals(41L, state.dnsHandle(29, 41))
+        assertEquals(0L, state.dnsHandle(28, 41))
+        assertEquals(0L, state.copy(ssid = null).dnsHandle(29, 41))
+        assertEquals(0L, state.copy(mode = RouteMode.Rule).dnsHandle(29, 41))
+        assertEquals(0L, state.copy(config = config.copy(enabled = false)).dnsHandle(29, 41))
+        assertNull(state.privateDnsNote(29))
+        val named = state.copy(privateDnsProvider = "private.test")
+        assertEquals("private.test", named.privateDnsNote(29))
+        assertNull(named.privateDnsNote(28))
+    }
+
     @get:Rule val folder = TemporaryFolder()
 
     @Test fun readsProvisionedRulesAndPreservesDnsOnEditAndReload() {
@@ -27,18 +41,27 @@ class WifiModeStoreTest {
     }
 
     @Test fun importsLegacyPathAndPrefersDeviceProtectedSnapshot() {
-        val current = folder.newFolder("device-protected").resolve("wifi_modes.json")
-        val legacy = folder.newFile("wifi_modes.json")
-        val provisioned = WifiModeConfig(true, listOf(WifiModeRule(" HomeNet ", "direct", "wifi")))
-        WifiModeStore(legacy).save(provisioned)
+        val current = folder.newFolder("device-protected", "no_backup").resolve("wifi_modes.json")
+        val legacy = folder.newFolder("credential-protected", "no_backup").resolve("wifi_modes.json")
+        // The existing store omits dns for profile rules and preserves exact names.
+        val oldJson = """{"enabled":true,"rules":[{"ssid":" HomeNet ","mode":"direct","dns":"wifi"},{"ssid":"Café Lumen","mode":"rule"},{"ssid":"Office","mode":"global","dns":"profile"}]}"""
+        legacy.writeText(oldJson)
         val store = WifiModeStore(current, legacy)
-        assertEquals(provisioned, store.load())
+        val provisioned = store.load()
+        assertTrue(provisioned.enabled)
+        assertTrue(provisioned.find(" HomeNet ")!!.usesWifiDns)
+        assertNull(provisioned.find("HomeNet"))
+        assertEquals("profile", provisioned.find("Café Lumen")?.dns)
+        assertEquals(RouteMode.Global, provisioned.find("Office")?.routeMode)
+        assertFalse(current.exists())
         store.migrate()
         assertEquals(provisioned, WifiModeStore(current).load())
+        assertEquals(oldJson, legacy.readText())
         store.save(provisioned.copy(enabled = false))
         store.migrate()
         assertFalse(store.load().enabled)
-        assertEquals(provisioned, WifiModeStore(legacy).load())
+        assertEquals("wifi", store.load().find(" HomeNet ")?.dns)
+        assertEquals(oldJson, legacy.readText())
     }
 
     @Test fun invalidFilesFallBackAndInvalidSaveKeepsLastSnapshot() {

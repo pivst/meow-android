@@ -12,12 +12,15 @@
 use crate::engine::{self, DnsUpstreams};
 use anyhow::{anyhow, Context, Result};
 use meow_api::routes::DnsServerHandle;
+use meow_common::DnsMode;
 use meow_config::raw::{RawConfig, RawDns};
 use meow_config::rule_provider::RuleProvider;
 use meow_config::DnsConfig;
+use meow_dns::{DnsClient, Resolver, ResolverGen};
 use meow_tunnel::Tunnel;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// What a switch rebuilds from, for the life of one engine start.
@@ -28,11 +31,66 @@ pub(crate) struct LiveDns {
     config_path: Option<String>,
     /// What the engine runs on now.
     upstreams: Mutex<DnsUpstreams>,
+    wifi: Mutex<Option<WifiDns>>,
     /// The API's copy of the running config. Its `dns:` follows each switch:
     /// GET /configs reports it, and later API commits compare against it.
     raw_config: Arc<RwLock<RawConfig>>,
     rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
     dns_server: Arc<RwLock<Option<DnsServerHandle>>>,
+}
+
+struct WifiDns {
+    network: u64,
+    servers: Vec<SocketAddr>,
+    profile: ResolverGen,
+    resolver: Arc<Resolver>,
+}
+
+impl WifiDns {
+    fn new(network: u64, servers: Vec<SocketAddr>, profile: ResolverGen) -> Self {
+        let client = Arc::new(DnsClient::system_with_nameservers(
+            servers.clone(),
+            crate::protect::wifi_socket_factory(network),
+        ));
+        let mut resolver = Resolver::with_nameserver(Arc::clone(&client), DnsMode::Mapping, true);
+        resolver.set_infrastructure_resolver(Arc::clone(&profile.resolver));
+        let mut direct =
+            Resolver::with_nameserver(client, DnsMode::Normal, profile.resolver.ipv6_enabled());
+        direct.set_infrastructure_resolver(Arc::clone(
+            profile
+                .resolver
+                .direct_resolver()
+                .unwrap_or(&profile.resolver),
+        ));
+        resolver.set_direct_resolver(Arc::new(direct));
+        // Recognize addresses an app still holds from the profile without
+        // answering new requests from its fake-IP pool or forward cache.
+        if let Some(pool) = profile
+            .resolver
+            .fake_ip_v4_net()
+            .and_then(|prefix| profile.resolver.fakeip_pool_over(prefix))
+        {
+            resolver.set_fakeip_v4(pool);
+        }
+        if let Some(pool) = profile
+            .resolver
+            .fake_ip_v6_net()
+            .and_then(|prefix| profile.resolver.fakeip_pool_over(prefix))
+        {
+            resolver.set_fakeip_v6(pool);
+        }
+        resolver.restore_reverse_cache(profile.resolver.reverse_cache_snapshot());
+        Self {
+            network,
+            servers,
+            profile,
+            resolver: Arc::new(resolver),
+        }
+    }
+
+    fn publish(&self, tunnel: &Tunnel) {
+        tunnel.set_resolver(Arc::clone(&self.resolver), true);
+    }
 }
 
 impl LiveDns {
@@ -48,9 +106,44 @@ impl LiveDns {
             profile_dns,
             config_path,
             upstreams: Mutex::new(upstreams),
+            wifi: Mutex::new(None),
             raw_config,
             rule_providers,
             dns_server,
+        }
+    }
+
+    /// Publish TUN and DIRECT DNS together, leaving the profile host resolver
+    /// installed for proxy endpoints and retaining its resolver for restoration.
+    pub(crate) fn set_wifi(&self, tunnel: &Tunnel, target: Option<(u64, Vec<SocketAddr>)>) {
+        let mut wifi = self.wifi.lock();
+        let slot = tunnel.resolver_slot();
+        let current = {
+            let snapshot = slot.read();
+            ResolverGen {
+                resolver: Arc::clone(&snapshot.resolver),
+                enabled: snapshot.enabled,
+            }
+        };
+        let previous = wifi
+            .take()
+            .filter(|active| Arc::ptr_eq(&active.resolver, &current.resolver));
+        match (previous, target) {
+            (Some(active), Some((network, servers)))
+                if active.network == network && active.servers == servers =>
+            {
+                *wifi = Some(active);
+            }
+            (previous, Some((network, servers))) => {
+                let profile = previous.map_or(current, |active| active.profile);
+                let active = WifiDns::new(network, servers, profile);
+                active.publish(tunnel);
+                *wifi = Some(active);
+            }
+            (Some(active), None) => {
+                tunnel.set_resolver(active.profile.resolver, active.profile.enabled)
+            }
+            (None, None) => {}
         }
     }
 
@@ -81,6 +174,15 @@ impl LiveDns {
     async fn rebuild(&self, tunnel: &Tunnel, candidate: &RawConfig) -> Result<Option<DnsConfig>> {
         let route = tunnel.route_snapshot();
         let rule_providers = self.rule_providers.read().clone();
+        let profile = self
+            .wifi
+            .lock()
+            .as_ref()
+            .filter(|active| Arc::ptr_eq(&active.resolver, &tunnel.resolver()))
+            .map_or_else(
+                || tunnel.resolver(),
+                |active| Arc::clone(&active.profile.resolver),
+            );
         meow_api::routes::reconcile_dns_config(
             &self.raw_config,
             candidate,
@@ -88,7 +190,7 @@ impl LiveDns {
             &route.proxies,
             Some(&rule_providers),
             None,
-            Some(tunnel.resolver()),
+            Some(profile),
             Some(&route.dialer_registry),
         )
         .await
@@ -106,13 +208,36 @@ impl LiveDns {
         upstreams: DnsUpstreams,
     ) {
         if let Some(dns) = dns {
-            dns.resolver
-                .restore_reverse_cache(tunnel.resolver().reverse_cache_snapshot());
-            // The tunnel's resolver slot (routing lookups, DIRECT dials) and
-            // the host hook proxy adapters resolve server names through.
-            meow_api::routes::install_resolver_everywhere(tunnel, &self.dns_server, dns);
-            // The tun2socks DNS intercept.
-            *crate::DNS_RESOLVER.write() = Some(Arc::clone(&dns.resolver));
+            let mut wifi = self.wifi.lock();
+            let current = tunnel.resolver();
+            if let Some(active) = wifi
+                .take()
+                .filter(|active| Arc::ptr_eq(&active.resolver, &current))
+            {
+                dns.resolver
+                    .restore_reverse_cache(active.profile.resolver.reverse_cache_snapshot());
+                meow_common::set_host_resolver(Arc::new(
+                    meow_dns::ResolverHostHook::new_with_proxy_resolver(
+                        Arc::clone(&dns.resolver),
+                        dns.proxy_resolver.clone(),
+                    ),
+                ));
+                let replacement = WifiDns::new(
+                    active.network,
+                    active.servers,
+                    ResolverGen {
+                        resolver: Arc::clone(&dns.resolver),
+                        enabled: dns.enabled,
+                    },
+                );
+                replacement.publish(tunnel);
+                *wifi = Some(replacement);
+            } else {
+                dns.resolver
+                    .restore_reverse_cache(current.reverse_cache_snapshot());
+                meow_api::routes::install_resolver_everywhere(tunnel, &self.dns_server, dns);
+            }
+            meow_api::routes::publish_respect_rules(dns, tunnel);
         }
         self.raw_config.write().dns = candidate.dns;
         *self.upstreams.lock() = upstreams;
@@ -154,12 +279,14 @@ pub(crate) fn switch(upstreams: DnsUpstreams) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{dns_query, from_the_profile_nameserver, txt_nameserver, SERIAL};
+    use crate::test_support::{
+        dns_query, from_the_profile_nameserver, start, txt_nameserver, SERIAL,
+    };
     use std::net::IpAddr;
     use std::time::Duration;
 
     fn resolver() -> Arc<meow_dns::Resolver> {
-        crate::DNS_RESOLVER.read().clone().expect("a resolver")
+        engine::tunnel().unwrap().resolver()
     }
 
     fn nameservers() -> Option<Vec<String>> {
@@ -177,32 +304,102 @@ mod tests {
         from_the_profile_nameserver(&reply)
     }
 
-    /// Starts an engine on `profile`, run from a fresh home dir that the
-    /// returned guard removes along with the engine.
-    fn start(profile: &str, upstreams: DnsUpstreams, name: &str) -> impl Drop {
-        struct Running(std::path::PathBuf);
-        impl Drop for Running {
-            fn drop(&mut self) {
-                crate::stop_engine();
-                *crate::HOME_DIR.lock() = None;
-                let _ = std::fs::remove_dir_all(&self.0);
+    async fn address_server(last: u8) -> std::net::SocketAddr {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut question = [0u8; 512];
+            while let Ok((size, peer)) = socket.recv_from(&mut question).await {
+                let mut reply = question[..size].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                if reply[size - 4..size - 2] == [0, 1] {
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, last,
+                    ]);
+                }
+                socket.send_to(&reply, peer).await.unwrap();
             }
-        }
-        // `<dir>/meow`, as the app's `no_backup/meow`: the engine takes the
-        // parent for `XDG_CONFIG_HOME`, and keeps its logbook under the home.
-        let dir = std::env::temp_dir().join(format!("meow-{name}-{}", std::process::id()));
-        let home = dir.join("meow");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("config.yaml"), profile).unwrap();
-        *crate::HOME_DIR.lock() = Some(home.to_str().unwrap().to_string());
-        let running = Running(dir);
-        assert_eq!(
-            crate::start_engine(None, None, None, upstreams),
-            0,
-            "{}",
-            crate::get_error()
+        });
+        address
+    }
+
+    #[test]
+    fn wifi_generation_switches_direct_and_tcp_but_keeps_profile_bootstrap_and_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock();
+        let rt = crate::get_runtime();
+        let profile_server = rt.block_on(address_server(7));
+        let wifi_server = rt.block_on(address_server(8));
+        let next_server = rt.block_on(address_server(9));
+        let _engine = start(
+            &format!("ipv6: true\ndns:\n  nameserver: ['udp://{profile_server}']\nrules: ['MATCH,DIRECT']\n"),
+            DnsUpstreams::Profile,
+            "wifi-generation",
         );
-        running
+        let tunnel = engine::tunnel().unwrap();
+        let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        let profile = tunnel.resolver();
+        let cached = IpAddr::from([203, 0, 113, 8]);
+        profile.preload_cache("cached.test", &[cached], Duration::from_secs(60));
+
+        let (mut tcp, peer) = tokio::io::duplex(1024);
+        let stream = rt.spawn(meow_dns::server::serve_tcp_stream(
+            peer,
+            tunnel.resolver_slot(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        assert!(crate::set_wifi_mode(
+            session,
+            Some(meow_common::TunnelMode::Direct),
+            41,
+            vec![wifi_server]
+        ));
+        assert!(!crate::set_wifi_mode(
+            session + 1,
+            None,
+            42,
+            vec![next_server]
+        ));
+        let wifi = tunnel.resolver();
+        assert!(crate::set_wifi_mode(session, None, 41, vec![wifi_server]));
+        assert!(Arc::ptr_eq(&wifi, &tunnel.resolver()));
+
+        for (network, server, last) in [(41, wifi_server, 8), (42, next_server, 9)] {
+            assert!(crate::set_wifi_mode(session, None, network, vec![server]));
+            rt.block_on(async {
+                let active = tunnel.resolver();
+                let direct = active.direct_resolver().unwrap();
+                assert_eq!(
+                    direct.resolve_ip("destination.test").await.unwrap(),
+                    Some(IpAddr::from([192, 0, 2, last]))
+                );
+                let proxy = meow_common::resolve_host_all("cold-proxy.test", 443)
+                    .await
+                    .unwrap();
+                assert_eq!(proxy, [std::net::SocketAddr::from(([192, 0, 2, 7], 443))]);
+
+                let question = dns_query("app.test", 1);
+                tcp.write_u16(u16::try_from(question.len()).unwrap())
+                    .await
+                    .unwrap();
+                tcp.write_all(&question).await.unwrap();
+                let len = tcp.read_u16().await.unwrap();
+                let mut reply = vec![0; usize::from(len)];
+                tcp.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply[reply.len() - 4..], &[192, 0, 2, last]);
+            });
+        }
+
+        assert!(crate::set_wifi_mode(session, None, 0, vec![]));
+        assert!(Arc::ptr_eq(&profile, &tunnel.resolver()));
+        assert_eq!(
+            rt.block_on(profile.resolve_ip("cached.test")).unwrap(),
+            Some(cached)
+        );
+        drop(tcp);
+        rt.block_on(stream).unwrap().unwrap();
     }
 
     #[test]
@@ -229,7 +426,7 @@ mod tests {
             };
             crate::get_runtime().block_on(meow_tunnel::udp::handle_udp(inner, b"test", src, meta));
         };
-        let switch = |session, mode| crate::set_session_mode(session, mode);
+        let switch = |session, mode| crate::set_wifi_mode(session, Some(mode), 0, vec![]);
         send();
         let old = inner.nat_table.get(&(src, dst)).unwrap().value().clone();
         assert_eq!(old.proxy_name.as_ref(), "REJECT");
@@ -259,7 +456,7 @@ mod tests {
         assert!(inner.nat_table.is_empty());
     }
 
-    /// Off and on again on a running engine: the queries move to the other
+    /// Off and on again with rule-routed profile DNS on a running engine: the queries move to the other
     /// upstreams, everything the tunnel and tun2socks resolve through moves
     /// with them, and the addresses answered before the switch still name
     /// their hosts: a real one, and a fake one also for a profile that
@@ -271,7 +468,7 @@ mod tests {
         let nameserver = rt.block_on(txt_nameserver());
         let engine = start(
             &format!(
-                "dns:\n  store-fake-ip: true\n  nameserver: [\"udp://{nameserver}\"]\n\
+                "dns:\n  store-fake-ip: true\n  respect-rules: true\n  proxy-server-nameserver: [127.0.0.1]\n  nameserver: [\"udp://{nameserver}\"]\n\
                  rules: ['MATCH,DIRECT']\n"
             ),
             DnsUpstreams::Profile,
@@ -323,7 +520,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resolver(), &profile));
 
         drop(engine);
-        assert!(crate::DNS_RESOLVER.read().is_none());
+        assert!(engine::tunnel().is_none());
         // With no engine there is nothing to switch.
         switch(DnsUpstreams::Builtin).unwrap();
     }

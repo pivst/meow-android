@@ -40,4 +40,8 @@
     <string name="wifi_using_default">%1$s · Using default (%2$s)</string>
     <string name="wifi_follow_profile">Follow profile</string>
     <string name="wifi_not_now">Not now</string>
+    <string name="wifi_dns_switch">Use this network\'s DNS</string>
+    <string name="wifi_dns_subtitle">Use this network’s DNS servers for apps and direct connections.</string>
+    <string name="wifi_dns_row">Uses this network\'s DNS</string>
+    <string name="wifi_dns_private">Wi-Fi DNS uses plain DNS. Android Private DNS (%1$s) does not apply.</string>
 </resources>

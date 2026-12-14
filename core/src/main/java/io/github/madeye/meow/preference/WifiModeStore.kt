@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 @Serializable
 data class WifiModeRule(val ssid: String, val mode: String, val dns: String = "profile") {
     val routeMode get() = checkNotNull(RouteMode.fromWire(mode))
+    val usesWifiDns get() = routeMode == RouteMode.Direct && dns == "wifi"
 
     companion object {
         fun validName(name: String): Boolean = name.isNotEmpty() && name != "<unknown ssid>" &&

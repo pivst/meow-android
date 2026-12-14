@@ -1,5 +1,6 @@
 package io.github.madeye.meow.ui.screens.networks
 
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -110,7 +111,12 @@ internal fun NetworksScreen(
                 }
             }
         }
-        if (updateError) item { Text(stringResource(R.string.wifi_action_failed), color = MaterialTheme.meow.danger) }
+        if (updateError) item {
+            Text(
+                stringResource(R.string.wifi_action_failed),
+                color = MaterialTheme.meow.danger,
+            )
+        }
         if (state.wifi) {
             item { SectionHeader(stringResource(R.string.wifi_connected_now)) }
             item {
@@ -127,7 +133,12 @@ internal fun NetworksScreen(
                     color = colors.panel,
                     border = BorderStroke(1.dp, colors.accent),
                 ) {
-                    NetworkLine(title, Modifier.padding(horizontal = 12.dp, vertical = 8.dp).then(edit), colors.accent) {
+                    NetworkLine(
+                        title = title,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).then(edit),
+                        wifiTint = colors.accent,
+                        usesWifiDns = currentRule?.usesWifiDns == true,
+                    ) {
                         if (currentRule != null) {
                             ModePill(state.mode)
                         } else if (state.config.enabled) {
@@ -208,6 +219,7 @@ internal fun NetworksScreen(
             rule = rule,
             defaultMode = state.defaultMode,
             connected = rule != null && rule.ssid == currentRule?.ssid,
+            privateDnsProvider = state.privateDnsNote(Build.VERSION.SDK_INT),
             names = state.config.rules.map { it.ssid }.toSet(),
             dismiss = { adding = false; editing = null },
             onCommand = onCommand,
@@ -243,6 +255,7 @@ private fun RememberedNetworkRow(rule: WifiModeRule, onEdit: () -> Unit, onForge
             modifier = Modifier.heightIn(min = 56.dp).background(colors.panel)
                 .clickable(role = Role.Button, onClick = onEdit).padding(horizontal = 16.dp),
             wifiTint = colors.mutedText,
+            usesWifiDns = rule.usesWifiDns,
         ) {
             ModePill(rule.routeMode)
         }
@@ -254,6 +267,7 @@ private fun NetworkLine(
     title: String,
     modifier: Modifier = Modifier,
     wifiTint: Color? = null,
+    usesWifiDns: Boolean = false,
     trailing: @Composable () -> Unit,
 ) {
     Row(
@@ -262,7 +276,16 @@ private fun NetworkLine(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         wifiTint?.let { Icon(Icons.Filled.Wifi, contentDescription = null, tint = it) }
-        Text(title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (Build.VERSION.SDK_INT >= 29 && usesWifiDns) {
+                Text(
+                    stringResource(R.string.wifi_dns_row),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.meow.mutedText,
+                )
+            }
+        }
         trailing()
     }
 }
@@ -281,12 +304,14 @@ internal fun NetworkEditSheet(
     rule: WifiModeRule?,
     defaultMode: RouteMode,
     connected: Boolean,
+    privateDnsProvider: String?,
     names: Set<String>,
     dismiss: () -> Unit,
     onCommand: suspend (WifiModeCommand) -> Result,
 ) {
     var name by remember(rule?.ssid) { mutableStateOf(rule?.ssid.orEmpty()) }
     var mode by remember(rule?.ssid) { mutableStateOf(rule?.routeMode ?: defaultMode) }
+    var wifiDns by remember(rule?.ssid) { mutableStateOf(rule?.usesWifiDns == true) }
     var error by remember(rule?.ssid) { mutableStateOf<Result?>(null) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -325,7 +350,32 @@ internal fun NetworkEditSheet(
             }
             Text(stringResource(R.string.wifi_mode_label), style = MaterialTheme.typography.titleSmall)
             ModeSegments(mode, enabled = !busy, onSelect = { mode = it })
-            // Per-network options belong here, before the sheet actions.
+            if (Build.VERSION.SDK_INT >= 29 && mode == RouteMode.Direct) {
+                val label = stringResource(R.string.wifi_dns_switch)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            stringResource(R.string.wifi_dns_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.meow.mutedText,
+                        )
+                    }
+                    Switch(
+                        checked = wifiDns,
+                        onCheckedChange = { wifiDns = it },
+                        enabled = !busy,
+                        modifier = Modifier.testTag("wifi_dns_switch").semantics { contentDescription = label },
+                    )
+                }
+            }
+            if (mode == RouteMode.Direct && privateDnsProvider != null) {
+                Text(stringResource(R.string.wifi_dns_private, privateDnsProvider), style = MaterialTheme.typography.bodySmall)
+            }
             if (error != null) {
                 Text(
                     stringResource(when (error) {
@@ -348,7 +398,10 @@ internal fun NetworkEditSheet(
                         rule == null && name in names -> Result.Duplicate
                         else -> null
                     }
-                    if (error == null) submit(WifiModeCommand(if (rule == null) Action.Add else Action.Edit, mode, name))
+                    if (error == null) {
+                        val dns = if (Build.VERSION.SDK_INT < 29) null else if (mode == RouteMode.Direct && wifiDns) "wifi" else "profile"
+                        submit(WifiModeCommand(if (rule == null) Action.Add else Action.Edit, mode, name, dns = dns))
+                    }
                 },
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
