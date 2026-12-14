@@ -31,13 +31,13 @@ missing_const_for_thread_local = "allow"
 # uTLS fingerprints built in; hysteria2's quiche links the same copy).
 # boring-sys vendors BoringSSL (~few MB per ABI, needs cmake + NDK C++ at
 # build time).
-meow-tunnel = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
-meow-config = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"] }
-meow-dns = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
-meow-api = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3" }
-meow-common = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["logbook", "traffic-ledger"] }
-meow-transport = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp", "reality"] }
-meow-proxy = { git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "public-suffix"] }
+meow-tunnel = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0" }
+meow-config = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"] }
+meow-dns = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0" }
+meow-api = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0" }
+meow-common = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0", features = ["logbook", "traffic-ledger"] }
+meow-transport = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0", features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp", "reality"] }
+meow-proxy = { git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "public-suffix"] }
 
 # Explicit pin (transitive through meow-tunnel; surfaced here because
 # engine startup builds DashMap<String, Arc<ProxyProvider>> for ApiServer::new
@@ -76,7 +76,7 @@ anyhow = "1"
 nix = { version = "0.29", features = ["fs"] }
 
 # tun2socks
-lwip = { package = "meow-lwip", git = "https://github.com/pivst/meow-rs.git", rev = "b499f7385a2b122c781dcb1c8cedbb1e7a74fba3", features = ["libc-malloc"] }
+lwip = { package = "meow-lwip", git = "https://github.com/pivst/meow-rs.git", rev = "f1153983015bab9fb2574bad9ecfe9e4088bbef0", features = ["libc-malloc"] }
 
 # Persistent DNS answer cache (single-writer KV at $HOME_DIR/doh-cache.redb;
 # filename retained for backward compatibility).
