@@ -783,14 +783,21 @@ async fn dispatch_udp(
         // The app tuple is the NAT key even when FakeIP becomes a hostname.
         // Keep name-capable outbounds on that hostname without a local query.
         let hosts_override = if metadata.domain_udp_target().is_some() {
-            match inner.resolver().resolve_hosts_override(&metadata.host).await {
+            match inner
+                .resolver()
+                .resolve_hosts_override(&metadata.host)
+                .await
+            {
                 meow_dns::HostsOverride::None => false,
                 meow_dns::HostsOverride::Resolved(ip) => {
                     metadata.dst_ip = Some(ip);
                     true
                 }
                 meow_dns::HostsOverride::NoEnabledAddress => {
-                    warn!("UDP hosts override for {} resolved no enabled address", metadata.host);
+                    warn!(
+                        "UDP hosts override for {} resolved no enabled address",
+                        metadata.host
+                    );
                     return None;
                 }
             }
@@ -818,7 +825,9 @@ async fn dispatch_udp(
             lease
                 .dial(async {
                     meow_proxy::group::prime_udp_selection_shape(proxy, &metadata).await;
-                    inner.dial_udp_hosts_override(&resolved, &mut metadata).await
+                    inner
+                        .dial_udp_hosts_override(&resolved, &mut metadata)
+                        .await
                 })
                 .await
         } else {
