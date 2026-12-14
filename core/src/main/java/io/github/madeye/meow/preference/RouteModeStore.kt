@@ -10,11 +10,7 @@ import java.io.IOException
  * it survives reconnects and `:vpn` restarts. `null` until the user picks one,
  * meaning "follow the profile's `mode:`".
  *
- * The UI process writes it and `:vpn` reads it, so it cannot live in
- * [DataStore]: SharedPreferences loads its file once per process and never
- * re-reads it, and `:vpn` stays alive as long as an Activity is bound to the
- * service, so a later engine start would see the value from its first read.
- * A one-line file is read fresh every time.
+ * The service writes it. Both processes can read a complete snapshot.
  */
 class RouteModeStore(private val file: File) {
 
@@ -28,7 +24,11 @@ class RouteModeStore(private val file: File) {
             null
         }
 
-    fun save(mode: RouteMode) {
+    fun save(mode: RouteMode?) {
+        if (mode == null) {
+            if (!file.delete() && file.exists()) throw IOException("cannot remove $file")
+            return
+        }
         val tmp = File(file.path + ".tmp")
         try {
             tmp.writeText(mode.wire)
