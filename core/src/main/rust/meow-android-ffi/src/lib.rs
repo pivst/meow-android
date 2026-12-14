@@ -377,6 +377,10 @@ async fn start_engine_async(
         config.sub_rules,
         config.dialer_registry,
     );
+    {
+        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
+    }
     // The UDP NAT sweeper: evicts sessions idle in both directions (the
     // tun2socks reply readers touch the same clock on every reply).
     tunnel.spawn_background_tasks();
