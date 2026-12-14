@@ -3,8 +3,8 @@
 //! dispatches every accepted flow in-process via
 //! `meow_tunnel::tcp::handle_tcp` — same pattern as meow-ios.
 //!
-//! DNS is handled in-process: UDP/53 packets are intercepted pre-stack and
-//! every query goes to `DnsServer::handle_query` — A/AAAA for fake-IP
+//! DNS is handled in-process: reassembled UDP/53 messages from either IP family
+//! go to `DnsServer::handle_query` — A/AAAA for fake-IP
 //! synthesis, other qtypes forwarded over the same upstreams. No loopback
 //! DNS server socket exists.
 
@@ -203,7 +203,6 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     let egress_tx_lwip = egress_tx.clone();
     let udp_lwip = udp.clone();
     let flow_tasks_lwip = flow_tasks.clone();
-    let flow_tasks_dns = flow_tasks.clone();
     // lwip's Rust listener/socket wrappers are backed by C callbacks that
     // mutate Rust queues and wakers through raw pointers. Keep all wrapper
     // polling and UDP writes on one task; detached tasks only own accepted
@@ -250,7 +249,34 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 udp_pkt = udp_read.next() => {
                     match udp_pkt {
                         Some((payload, src, dst)) => {
-                            udp_lwip.enqueue((src, dst), payload, &flow_tasks_lwip);
+                            if dst.port() != 53 {
+                                udp_lwip.enqueue((src, dst), payload, &flow_tasks_lwip);
+                                continue;
+                            }
+                            let handle = {
+                                let permit = match Arc::clone(&dns_sem).try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        warn_capped(&DNS_CAP_LOG_LAST_MS, "tun2socks: DNS burst cap reached, dropping query");
+                                        continue;
+                                    }
+                                };
+                                let reply_tx = udp_lwip.reply_tx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let work = async {
+                                        let Some(resolver) = crate::DNS_RESOLVER.read().clone() else { return; };
+                                        match DnsServer::handle_query(&payload, &resolver).await {
+                                            Ok(response) => { let _ = reply_tx.try_send((response, dst, src)); }
+                                            Err(error) => trace!("tun2socks: DNS query failed: {error}"),
+                                        }
+                                    };
+                                    if tokio::time::timeout(DNS_TASK_TIMEOUT, work).await.is_err() {
+                                        trace!("tun2socks: DNS task exceeded its deadline");
+                                    }
+                                })
+                            };
+                            track_flow_task(&flow_tasks_lwip, handle);
                         }
                         None => break,
                     }
@@ -289,7 +315,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
         }
     });
 
-    // TUN reader: reads raw IP packets, intercepts DNS pre-stack. It sleeps in
+    // TUN reader: forwards raw IP packets for common reassembly. It sleeps in
     // epoll until the fd is readable: an idle VPN must not keep waking the
     // CPU, as polling the fd every 200 µs did (~750 wakeups a second).
     let tun_reader_handle = tokio::spawn(async move {
@@ -337,60 +363,6 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 }
                 let n = n as usize;
                 let ip_data = &read_buf[..n];
-
-                // In-process DNS: intercept UDP/53 pre-stack.
-                if parse_udp_packet(ip_data).is_some_and(|p| p.dst_port == 53) {
-                    let permit = match dns_sem.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            warn_capped(
-                                &DNS_CAP_LOG_LAST_MS,
-                                "tun2socks: DNS burst cap reached, dropping query",
-                            );
-                            continue;
-                        }
-                    };
-                    let request = ip_data.to_vec();
-                    let egress = egress_tx.clone();
-                    let handle = tokio::spawn(async move {
-                        let _permit = permit;
-                        let work = async {
-                            let Some(parsed) = parse_udp_packet(&request) else {
-                                return;
-                            };
-                            // Every qtype, not just A/AAAA: HTTPS, TXT, MX,
-                            // PTR, … then use the upstreams Settings' Built-in
-                            // DNS switch picked, and HTTPS/SVCB answers for a
-                            // fake-IP name lose the address hints that would
-                            // route around it.
-                            let Some(resolver) = crate::DNS_RESOLVER.read().clone() else {
-                                trace!("tun2socks: DNS dropped — resolver not ready");
-                                return;
-                            };
-                            let response_payload =
-                                match DnsServer::handle_query(parsed.payload, &resolver).await {
-                                    Ok(bytes) => bytes,
-                                    Err(e) => {
-                                        trace!("tun2socks: DnsServer::handle_query error: {}", e);
-                                        return;
-                                    }
-                                };
-                            let Some(reply_pkt) = build_udp_reply(&request, &response_payload)
-                            else {
-                                return;
-                            };
-                            let _ = egress.send(reply_pkt);
-                        };
-                        if tokio::time::timeout(DNS_TASK_TIMEOUT, work).await.is_err() {
-                            trace!(
-                                "tun2socks: DNS task exceeded {:?}, aborting",
-                                DNS_TASK_TIMEOUT
-                            );
-                        }
-                    });
-                    track_flow_task(&flow_tasks_dns, handle);
-                    continue;
-                }
 
                 let frame: AnyIpPktFrame = ip_data.to_vec();
                 if !send_ingress(&stack_ingress_tx, frame, &mut stopped).await {
@@ -812,11 +784,13 @@ async fn relay_udp_replies(
 // UDP / IP packet helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 struct ParsedUdp<'a> {
     dst_port: u16,
     payload: &'a [u8],
 }
 
+#[cfg(test)]
 fn parse_udp_packet(ip_data: &[u8]) -> Option<ParsedUdp<'_>> {
     if ip_data.len() < 28 {
         return None;
@@ -844,43 +818,7 @@ fn parse_udp_packet(ip_data: &[u8]) -> Option<ParsedUdp<'_>> {
     })
 }
 
-fn build_udp_reply(orig_ip_data: &[u8], reply_payload: &[u8]) -> Option<Vec<u8>> {
-    if orig_ip_data.len() < 28 || (orig_ip_data[0] >> 4) != 4 || orig_ip_data[9] != 17 {
-        return None;
-    }
-    let ihl = (orig_ip_data[0] & 0x0F) as usize * 4;
-    if ihl < 20 || orig_ip_data.len() < ihl + 8 {
-        return None;
-    }
-    let total_len = 20u16
-        .checked_add(8)
-        .and_then(|n| n.checked_add(u16::try_from(reply_payload.len()).ok()?))?;
-    let udp_len = 8u16.checked_add(u16::try_from(reply_payload.len()).ok()?)?;
-
-    let mut pkt = Vec::with_capacity(usize::from(total_len));
-    pkt.push(0x45);
-    pkt.push(0x00);
-    pkt.extend_from_slice(&total_len.to_be_bytes());
-    pkt.extend_from_slice(&[0, 0]);
-    pkt.extend_from_slice(&[0x40, 0x00]);
-    pkt.push(64);
-    pkt.push(17);
-    pkt.extend_from_slice(&[0, 0]);
-    pkt.extend_from_slice(&orig_ip_data[16..20]); // src = original dst
-    pkt.extend_from_slice(&orig_ip_data[12..16]); // dst = original src
-
-    let cksum = ipv4_header_checksum(&pkt[0..20]);
-    pkt[10..12].copy_from_slice(&cksum.to_be_bytes());
-
-    pkt.extend_from_slice(&orig_ip_data[ihl + 2..ihl + 4]); // src port = original dst port
-    pkt.extend_from_slice(&orig_ip_data[ihl..ihl + 2]); // dst port = original src port
-    pkt.extend_from_slice(&udp_len.to_be_bytes());
-    pkt.extend_from_slice(&[0, 0]);
-    pkt.extend_from_slice(reply_payload);
-
-    Some(pkt)
-}
-
+#[cfg(test)]
 fn ipv4_header_checksum(h: &[u8]) -> u16 {
     let mut s: u32 = 0;
     for i in (0..h.len()).step_by(2) {
