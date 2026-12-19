@@ -437,6 +437,7 @@ async fn start_engine_async(
             // and `PUT /configs` must not persist into the stripped copy.
             None,
             Arc::clone(&raw_config),
+            Arc::new(meow_config::DiskConfigBaseline::new()),
             log_tx,
             Arc::clone(&proxy_providers),
             rule_providers,
@@ -445,6 +446,7 @@ async fn start_engine_async(
             listeners_for_api,
             // No external web UI dashboard — the app talks to the API
             // directly (added in meow-rs v0.15.1, #223).
+            None,
             None,
             dns_server,
             config.provider_dialer_registry.clone(),
