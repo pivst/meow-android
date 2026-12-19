@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
@@ -67,6 +68,7 @@ fun SettingsScreen(
     onNetworks: () -> Unit,
     onShowExitIpChange: (Boolean) -> Unit,
     onBuiltinDnsChange: (Boolean) -> Unit,
+    onIpv6Change: (Boolean) -> Unit,
     onStartOnBootChange: (Boolean) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onCheckForUpdates: () -> Unit,
@@ -157,6 +159,18 @@ fun SettingsScreen(
                 checked = state.builtinDns,
                 onCheckedChange = onBuiltinDnsChange,
                 modifier = Modifier.testTag("settings_builtin_dns"),
+            )
+            HorizontalDivider(color = MaterialTheme.meow.border)
+            // Off (the default) keeps IPv6 off the TUN even when the profile
+            // asks for it. The addresses are fixed at connect, so a flip
+            // waits for the next one.
+            SwitchRow(
+                icon = Icons.Filled.Language,
+                title = stringResource(R.string.settings_ipv6),
+                subtitle = stringResource(R.string.settings_ipv6_desc),
+                checked = state.ipv6,
+                onCheckedChange = onIpv6Change,
+                modifier = Modifier.testTag("settings_ipv6"),
             )
             HorizontalDivider(color = MaterialTheme.meow.border)
             // The subtitle names the services: every check sends them the

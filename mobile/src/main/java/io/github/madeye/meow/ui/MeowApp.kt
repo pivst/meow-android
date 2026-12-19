@@ -945,6 +945,7 @@ private fun SettingsRoute(
             onNetworks = onNetworks,
             onShowExitIpChange = viewModel::onShowExitIpChange,
             onBuiltinDnsChange = viewModel::onBuiltinDnsChange,
+            onIpv6Change = viewModel::onIpv6Change,
             onStartOnBootChange = viewModel::onStartOnBootChange,
             onThemeModeChange = viewModel::onThemeModeChange,
             onPrivacyPolicy = {

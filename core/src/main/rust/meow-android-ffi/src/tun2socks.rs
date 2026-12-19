@@ -1255,10 +1255,11 @@ mod tests {
         fn start() -> Self {
             Self::start_with_config(
                 "mode: rule\nrules: ['MATCH,DIRECT']\ndns:\n  nameserver: ['udp://127.0.0.1:9']\n",
+                false,
             )
         }
 
-        fn start_with_config(config: &str) -> Self {
+        fn start_with_config(config: &str, ipv6: bool) -> Self {
             let home = std::env::temp_dir().join(format!("meow-udp-{}", std::process::id()));
             let meow = home.join("meow");
             std::fs::create_dir_all(&meow).unwrap();
@@ -1266,7 +1267,7 @@ mod tests {
             *crate::HOME_DIR.lock() = Some(meow.to_str().unwrap().to_string());
             let mut running = Self { home, tun: None };
             assert_eq!(
-                crate::start_engine(None, None, None, engine::DnsUpstreams::Profile),
+                crate::start_engine(None, None, None, engine::DnsUpstreams::Profile, ipv6),
                 0,
                 "{}",
                 crate::get_error()
@@ -1370,6 +1371,7 @@ mod tests {
         let _serial = SERIAL.lock();
         let tun = UdpTun::start_with_config(
             "hosts:\n  pinned.invalid: 127.0.0.1\nmode: rule\nrules: ['DOMAIN-SUFFIX,invalid,DIRECT', 'MATCH,DIRECT']\ndns:\n  nameserver: ['udp://127.0.0.1:9']\n  response-rules:\n    - {match: '*', action: fake-ip, types: [A]}\n",
+            false,
         );
         let remote = udp_remote();
         let installer = engine::tunnel().unwrap();
@@ -1549,7 +1551,7 @@ mod tests {
         let nameserver = rt.block_on(txt_nameserver());
         let tun = UdpTun::start_with_config(&format!(
             "ipv6: true\nmode: rule\nrules: ['MATCH,DIRECT']\ndns:\n  nameserver: ['udp://{nameserver}']\n"
-        ));
+        ), true);
         let remote = UdpSocket::bind("[::1]:0").unwrap();
         remote
             .set_read_timeout(Some(Duration::from_secs(2)))

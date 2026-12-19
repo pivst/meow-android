@@ -90,7 +90,7 @@ pub(crate) fn start(profile: &str, upstreams: DnsUpstreams, name: &str) -> impl 
     *crate::HOME_DIR.lock() = Some(home.to_str().unwrap().to_string());
     let running = Running(dir);
     assert_eq!(
-        crate::start_engine(None, None, None, upstreams),
+        crate::start_engine(None, None, None, upstreams, false),
         0,
         "{}",
         crate::get_error()
