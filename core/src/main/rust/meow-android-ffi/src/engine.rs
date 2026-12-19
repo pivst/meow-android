@@ -611,7 +611,7 @@ mod import_tests {
         .unwrap();
         std::fs::write(home.join("config.yaml"), "existing active profile").unwrap();
         let yaml = "dns:\n  nameserver: [rcode://refused]\nrule-providers:\n  local:\n    type: file\n    behavior: classical\n    path: ./rules/local.yaml\nrules: ['RULE-SET,local,DIRECT']\n";
-        let (stripped, _) = strip(yaml, DnsUpstreams::Profile).unwrap();
+        let (stripped, _) = strip(yaml, DnsUpstreams::Profile, false).unwrap();
         let error = meow_config::load_config_from_str(&stripped)
             .await
             .err()
