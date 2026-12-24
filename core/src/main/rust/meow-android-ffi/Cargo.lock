@@ -1834,7 +1834,7 @@ dependencies = [
 [[package]]
 name = "meow-anytls"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "bytes",
  "libc",
@@ -1853,7 +1853,7 @@ dependencies = [
 [[package]]
 name = "meow-api"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "anyhow",
  "axum",
@@ -1891,7 +1891,7 @@ dependencies = [
 [[package]]
 name = "meow-common"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1918,7 +1918,7 @@ dependencies = [
 [[package]]
 name = "meow-config"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1952,7 +1952,7 @@ dependencies = [
 [[package]]
 name = "meow-dns"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1987,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "meow-lwip"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "bindgen",
  "bytes",
@@ -2002,7 +2002,7 @@ dependencies = [
 [[package]]
 name = "meow-proxy"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -2046,7 +2046,7 @@ dependencies = [
 [[package]]
 name = "meow-rules"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "ipnet",
  "maxminddb",
@@ -2062,7 +2062,7 @@ dependencies = [
 [[package]]
 name = "meow-transport"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm 0.10.3",
@@ -2110,12 +2110,12 @@ dependencies = [
 [[package]]
 name = "meow-trie"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 
 [[package]]
 name = "meow-tunnel"
 version = "0.33.3"
-source = "git+https://github.com/pivst/meow-rs.git?rev=bbada696c6893e417a3b1ca77b80d5b4451ff1d5#bbada696c6893e417a3b1ca77b80d5b4451ff1d5"
+source = "git+https://github.com/pivst/meow-rs.git?rev=eb4b818ab75deb164093577d44473e2bc80e596d#eb4b818ab75deb164093577d44473e2bc80e596d"
 dependencies = [
  "async-trait",
  "bytes",
