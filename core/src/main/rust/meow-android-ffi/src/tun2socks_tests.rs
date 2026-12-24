@@ -85,7 +85,15 @@ async fn interrupted_tun_read_keeps_the_queued_packet_ready() {
             .unwrap();
         // Inject an interrupt before the first read. No second packet will
         // arrive to generate another readable edge.
-        finish_tun_read(&mut ready, Some(io::ErrorKind::Interrupted.into()));
+        assert!(
+            finish_tun_read(
+                &mut ready,
+                Some(io::ErrorKind::Interrupted.into()),
+                &mut IoFailures::default(),
+                &AtomicU64::new(0)
+            )
+            .await
+        );
     }
     let data = timeout(Duration::from_secs(1), recv(&fd)).await.unwrap();
     assert_eq!(data, packet);
@@ -227,4 +235,174 @@ fn stop_joins_even_while_ingress_stays_readable() {
     producer.join().unwrap();
     assert!(before.elapsed() < Duration::from_secs(2));
     assert!(!TUN2SOCKS_ACTIVE.load(Ordering::SeqCst));
+}
+
+async fn injected_writes(
+    count: u8,
+    write: impl FnMut(RawFd, &[u8]) -> io::Result<usize>,
+) -> (io::Result<()>, u64) {
+    let (left, _peer) = pair();
+    // SAFETY: left remains open until the writer returns.
+    let fd = Arc::new(unsafe { AsyncFd::register(left.as_raw_fd()).unwrap() });
+    let (tx, rx) = mpsc::channel(16);
+    for i in 0..count {
+        tx.try_send(vec![i; 2]).unwrap();
+    }
+    drop(tx);
+    let drops = AtomicU64::new(0);
+    let result = timeout(
+        Duration::from_secs(2),
+        write_tun_with(fd, rx, &drops, write),
+    )
+    .await
+    .unwrap();
+    (result, drops.load(Ordering::Relaxed))
+}
+
+const PACKET_ERRORS: &[i32] = &[libc::ENOMEM, libc::ENOBUFS, libc::EINVAL, libc::EMSGSIZE];
+const FATAL_ERRORS: &[i32] = &[
+    libc::EBADF,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    libc::EBADFD,
+    libc::EIO,
+    libc::EFAULT,
+    libc::EBUSY,
+    libc::EPIPE,
+    libc::ENODEV,
+    libc::EPERM,
+];
+
+#[tokio::test]
+async fn tun_io_packet_errors_discard_only_the_failed_write() {
+    for &errno in PACKET_ERRORS {
+        let mut seen = vec![];
+        let (result, drops) = injected_writes(3, |_, packet| {
+            seen.push(packet[0]);
+            if packet[0] == 1 {
+                Err(io::Error::from_raw_os_error(errno))
+            } else {
+                Ok(packet.len())
+            }
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(seen, [0, 1, 2]);
+        assert_eq!(drops, 1);
+    }
+}
+
+#[tokio::test]
+async fn tun_io_interrupt_retries_whole_write() {
+    let mut seen = vec![];
+    let (result, drops) = injected_writes(2, |_, packet| {
+        seen.push(packet.to_vec());
+        if seen.len() == 1 {
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        } else {
+            Ok(packet.len())
+        }
+    })
+    .await;
+    result.unwrap();
+    assert_eq!(seen, [vec![0, 0], vec![0, 0], vec![1, 1]]);
+    assert_eq!(drops, 0);
+}
+
+#[tokio::test]
+async fn tun_io_terminal_and_short_writes_do_not_advance_or_retry() {
+    for &errno in FATAL_ERRORS.iter().chain(&[0]) {
+        let mut calls = 0;
+        let (result, drops) = injected_writes(2, |_, _| {
+            calls += 1;
+            if errno == 0 {
+                Ok(1)
+            } else {
+                Err(io::Error::from_raw_os_error(errno))
+            }
+        })
+        .await;
+        let err = result.unwrap_err();
+        if errno == 0 {
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        } else {
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+        assert_eq!((calls, drops), (1, 0));
+    }
+}
+
+#[tokio::test]
+async fn tun_io_persistent_errors_back_off_even_with_a_ready_fd() {
+    for errno in [libc::EINTR, libc::ENOBUFS, libc::EINVAL] {
+        let start = std::time::Instant::now();
+        let mut attempts = 0;
+        let (result, drops) = injected_writes(8, |_, packet| {
+            attempts += 1;
+            if attempts <= 7 {
+                Err(io::Error::from_raw_os_error(errno))
+            } else {
+                Ok(packet.len())
+            }
+        })
+        .await;
+        result.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        assert_eq!(drops, if errno == libc::EINTR { 0 } else { 7 });
+    }
+}
+
+#[tokio::test]
+async fn tun_io_read_errors_keep_the_edge_until_drained_or_terminal() {
+    let (left, peer) = pair();
+    // SAFETY: left remains open until the registration drops.
+    let fd = unsafe { AsyncFd::register(left.as_raw_fd()).unwrap() };
+    let packet = [1u8];
+    // SAFETY: peer is open and packet valid for the entire write.
+    assert_eq!(
+        unsafe { libc::write(peer.as_raw_fd(), packet.as_ptr().cast(), 1) },
+        1
+    );
+    let drops = AtomicU64::new(0);
+    let mut failures = IoFailures::default();
+    for &errno in PACKET_ERRORS {
+        let mut ready = timeout(Duration::from_secs(1), fd.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            finish_tun_read(
+                &mut ready,
+                Some(io::Error::from_raw_os_error(errno)),
+                &mut failures,
+                &drops
+            )
+            .await
+        );
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(1), recv(&fd)).await.unwrap(),
+        packet
+    );
+    let mut ready = fd.readable().await.unwrap();
+    for error in FATAL_ERRORS
+        .iter()
+        .map(|&e| Some(io::Error::from_raw_os_error(e)))
+        .chain([None])
+    {
+        assert!(!finish_tun_read(&mut ready, error, &mut failures, &drops).await);
+    }
+    assert!(
+        finish_tun_read(
+            &mut ready,
+            Some(io::Error::from_raw_os_error(libc::EAGAIN)),
+            &mut failures,
+            &drops
+        )
+        .await
+    );
+    assert_eq!(drops.load(Ordering::Relaxed), PACKET_ERRORS.len() as u64);
+    drop(ready);
+    assert!(timeout(Duration::from_millis(30), fd.readable())
+        .await
+        .is_err());
 }

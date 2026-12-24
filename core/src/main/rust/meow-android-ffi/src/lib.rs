@@ -755,9 +755,10 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeTunQueueSt
     _class: JClass,
 ) -> jstring {
     let (tcp, udp) = lwip::egress_full_counts();
+    let [read, write] = tun2socks::tun_io_drops();
     let [budget, flow, reply, socket] = tun2socks::udp_queue_drops();
     env.new_string(format!(
-        "ip_tcp_full={tcp} ip_udp_full={udp} udp_budget={budget} udp_flow_full={flow} udp_reply_full={reply} udp_would_block={socket}"
+        "ip_tcp_full={tcp} ip_udp_full={udp} udp_budget={budget} udp_flow_full={flow} udp_reply_full={reply} udp_would_block={socket} tun_read_drops={read} tun_write_drops={write}"
     ))
     .map(|s| s.into_raw())
     .unwrap_or(std::ptr::null_mut())

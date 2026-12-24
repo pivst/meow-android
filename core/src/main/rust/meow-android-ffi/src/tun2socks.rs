@@ -204,31 +204,97 @@ pub fn stop() {
 // saturation; cancellation drops only whole packets, never replays a prefix.
 const TUN_EGRESS_CAP: usize = 256;
 
-async fn write_tun(
+static WRITE_DROPS: AtomicU64 = AtomicU64::new(0);
+static READ_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "android")]
+pub(crate) fn tun_io_drops() -> [u64; 2] {
+    [&READ_DROPS, &WRITE_DROPS].map(|count| count.load(Ordering::Relaxed))
+}
+
+// Linux tun_get_user can reject just one frame or fail skb allocation.
+// tun_do_read also consumes the dequeued frame on a conversion error.
+// EBUSY can indicate a detached NAPI queue. Treat it and unknown errors
+// as terminal, along with descriptor, device and user-copy failures.
+fn packet_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOMEM | libc::ENOBUFS | libc::EINVAL | libc::EMSGSIZE)
+    )
+}
+
+#[derive(Default)]
+struct IoFailures {
+    streak: u8,
+    last_log: Option<std::time::Instant>,
+}
+
+impl IoFailures {
+    fn dropped(&mut self, direction: &str, error: &io::Error, drops: &AtomicU64) {
+        let total = drops.fetch_add(1, Ordering::Relaxed) + 1;
+        if self
+            .last_log
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.last_log = Some(std::time::Instant::now());
+            warn!("TUN {direction}: dropping packet ({error}), total={total}");
+        }
+    }
+
+    // A single error is free of delay. Repeated failures on a permanently
+    // ready fd (including interrupts) sleep 1, 2, 4, ... 64 ms until progress.
+    // The supervisor can abort a sleeping task immediately on stop.
+    async fn backoff(&mut self) {
+        self.streak = (self.streak + 1).min(8);
+        if self.streak >= 2 {
+            tokio::time::sleep(Duration::from_millis(1 << (self.streak - 2))).await;
+        }
+    }
+}
+
+async fn write_tun(tun: Arc<AsyncFd<RawFd>>, packets: mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+    write_tun_with(tun, packets, &WRITE_DROPS, |fd, packet| {
+        // SAFETY: the registration and the complete packet outlive this call.
+        let n = unsafe { libc::write(fd, packet.as_ptr().cast(), packet.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+    .await
+}
+
+async fn write_tun_with(
     tun: Arc<AsyncFd<RawFd>>,
     mut packets: mpsc::Receiver<Vec<u8>>,
+    drops: &AtomicU64,
+    mut write: impl FnMut(RawFd, &[u8]) -> io::Result<usize>,
 ) -> io::Result<()> {
+    let mut failures = IoFailures::default();
     while let Some(packet) = packets.recv().await {
         loop {
             let mut ready = tun.writable().await?;
-            match ready.try_io(|fd| {
-                let written =
-                    unsafe { libc::write(*fd.get_ref(), packet.as_ptr().cast(), packet.len()) };
-                if written < 0 {
-                    Err(io::Error::last_os_error())
-                } else if written as usize != packet.len() {
-                    Err(io::Error::new(
+            match ready.try_io(|fd| write(*fd.get_ref(), &packet)) {
+                Ok(Ok(n)) if n == packet.len() => {
+                    failures.streak = 0;
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "partial TUN packet write",
                     ))
-                } else {
-                    Ok(())
                 }
-            }) {
-                Ok(Ok(())) => break,
-                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) if packet_error(&e) => {
+                    failures.dropped("write", &e, drops);
+                    failures.backoff().await;
+                    break;
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => failures.backoff().await,
                 Ok(Err(e)) => return Err(e),
-                Err(_) => continue, // EAGAIN: park until writable, no polling.
+                // try_io cleared writability. Await the next edge with the whole packet.
+                Err(_) => failures.backoff().await,
             }
         }
     }
@@ -375,6 +441,7 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
         if TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
             return;
         }
+        let mut failures = IoFailures::default();
         let mut read_buf = vec![0u8; 65535];
 
         loop {
@@ -393,11 +460,12 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
                 let n = unsafe { libc::read(fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
                 if n <= 0 {
                     let error = (n < 0).then(io::Error::last_os_error);
-                    if !finish_tun_read(&mut ready, error) {
+                    if !finish_tun_read(&mut ready, error, &mut failures, &READ_DROPS).await {
                         return;
                     }
                     break;
                 }
+                failures.streak = 0;
                 let n = n as usize;
                 let ip_data = &read_buf[..n];
 
@@ -456,17 +524,28 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-// Retry an interrupt without losing the readable edge. A drained fd needs
-// another edge. EOF and terminal errors retire the reader and its session.
-fn finish_tun_read(
+// Retain the edge when another queued packet may already be readable.
+// Only EAGAIN proves the ring is drained.
+async fn finish_tun_read(
     ready: &mut tokio::io::unix::AsyncFdReadyGuard<'_, RawFd>,
     error: Option<io::Error>,
+    failures: &mut IoFailures,
+    drops: &AtomicU64,
 ) -> bool {
-    match error.map(|e| e.kind()) {
-        Some(io::ErrorKind::Interrupted) => ready.retain_ready(),
-        Some(io::ErrorKind::WouldBlock) => ready.clear_ready(),
-        _ => return false,
+    match error {
+        Some(e) if e.kind() == io::ErrorKind::Interrupted => ready.retain_ready(),
+        Some(e) if e.kind() == io::ErrorKind::WouldBlock => ready.clear_ready(),
+        Some(e) if packet_error(&e) => {
+            failures.dropped("read", &e, drops);
+            ready.retain_ready();
+        }
+        Some(e) => {
+            logging::bridge_log(&format!("tun2socks: reader stopped: {e}"));
+            return false;
+        }
+        None => return false,
     }
+    failures.backoff().await;
     true
 }
 
