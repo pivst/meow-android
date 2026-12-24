@@ -88,12 +88,14 @@ class ProxyGroupsViewModel(
     val uiState: StateFlow<ProxyGroupsUiState> = combine(
         vpn.state,
         selectedId,
+        vpn.runningProfileId,
         combine(groups, groupTests) { snapshot, tests ->
             snapshot.copy(groups = snapshot.groups.withTests(tests))
         },
         expanded,
-    ) { state, profileId, snapshot, expandedGroup ->
-        val current = state == BaseService.State.Connected && profileId != null && snapshot.profileId == profileId
+    ) { state, profileId, running, snapshot, expandedGroup ->
+        val current = state == BaseService.State.Connected && profileId != null &&
+            profileId == running && snapshot.profileId == profileId
         ProxyGroupsUiState(
             state = state,
             hasProfile = profileId != null,
@@ -105,8 +107,8 @@ class ProxyGroupsViewModel(
 
     init {
         viewModelScope.launch {
-            combine(vpn.state, selectedId, vpn.sessionGeneration, ::Triple).collect { (state, selected, session) ->
-                if (!snapshots.updateProfile(state == BaseService.State.Connected, selected, session)) return@collect
+            combine(vpn.runningProfileId, selectedId, vpn.sessionGeneration, ::Triple).collect { (running, selected, session) ->
+                if (!snapshots.updateProfile(running, selected, session)) return@collect
                 refreshJob?.cancel()
                 val previousTests = testJobs.values.toList()
                 testJobs.clear()
@@ -196,7 +198,8 @@ class ProxyGroupsViewModel(
 
     private fun isCurrentProfile(profileId: Long): Boolean =
         vpn.state.value == BaseService.State.Connected &&
-            selectedId.value == profileId && snapshots.current.profileId == profileId
+            vpn.runningProfileId.value == profileId && selectedId.value == profileId &&
+            snapshots.current.profileId == profileId
 
     private fun loadGroups(): Job? {
         val profileId = selectedId.value ?: return null

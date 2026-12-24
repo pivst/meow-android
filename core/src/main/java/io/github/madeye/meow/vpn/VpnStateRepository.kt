@@ -59,6 +59,10 @@ class VpnStateRepository(
     private val _traffic = MutableStateFlow(TrafficStats())
     val traffic: StateFlow<TrafficStats> = _traffic.asStateFlow()
 
+    // Only the service knows which profile passed validation and started.
+    private val _runningProfileId = MutableStateFlow<Long?>(null)
+    val runningProfileId: StateFlow<Long?> = _runningProfileId.asStateFlow()
+
     private val _profileName = MutableStateFlow("")
     val profileName: StateFlow<String> = _profileName.asStateFlow()
 
@@ -78,6 +82,7 @@ class VpnStateRepository(
     fun unbind(context: Context) {
         connection.disconnect(context)
         _wifiModes.value = null
+        _runningProfileId.value = null
     }
 
     /**
@@ -92,6 +97,7 @@ class VpnStateRepository(
                 _sessionGeneration.update { it + 1 }
             }
         } else {
+            _runningProfileId.value = null
             connectedSession.set(false)
         }
     }
@@ -109,12 +115,16 @@ class VpnStateRepository(
             }
             recorder.reset()
         } else {
+            _runningProfileId.value = null
             connectedSession.set(false)
         }
         if (!msg.isNullOrEmpty()) _messages.tryEmit(msg)
     }
 
     override fun trafficUpdated(profileId: Long, stats: TrafficStats) {
+        if (_state.value == BaseService.State.Connected) {
+            _runningProfileId.value = profileId.takeIf { it > 0 }
+        }
         _traffic.value = stats
         scope.launch(recordDispatcher) { recorder.record(stats) }
     }
