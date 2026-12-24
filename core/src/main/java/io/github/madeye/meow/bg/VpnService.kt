@@ -12,7 +12,6 @@ import io.github.madeye.meow.core.MeowCore
 import io.github.madeye.meow.preference.DataStore
 import io.github.madeye.meow.preference.PerAppConfigStore
 import io.github.madeye.meow.repo.PerAppMode
-import kotlinx.coroutines.CoroutineScope
 import org.json.JSONArray
 import timber.log.Timber
 import java.io.File
@@ -101,24 +100,33 @@ class VpnService : BaseVpnService(), BaseService.Interface {
 
     override fun onRevoke() = stopRunner()
 
-    override suspend fun killProcesses(scope: CoroutineScope) {
-        underlying?.stop()
-        underlying = null
-        networkChanges?.stop()
-        networkChanges = null
-        try {
-            super.killProcesses(scope)
-        } finally {
-            try {
-                conn?.close()
-            } finally {
+    override suspend fun killProcesses() {
+        val instance = data.meowInstance
+        data.meowInstance = null
+        stopAndCloseTun(
+            detach = {
+                try {
+                    underlying?.stop()
+                    underlying = null
+                    networkChanges?.stop()
+                    networkChanges = null
+                } finally {
+                    instance?.detach()
+                }
+            },
+            stop = { if (instance != null) MeowCore.nativeStopEngine() },
+            close = {
+                val tun = conn
                 conn = null
+                tun?.close()
+            },
+            clear = {
                 if (protectorInstalled) {
                     MeowCore.nativeClearVpnProtector()
                     protectorInstalled = false
                 }
-            }
-        }
+            },
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
@@ -136,8 +144,8 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         protectorInstalled = true
         val configDir = File(Core.deviceStorage.noBackupFilesDir, "meow")
         configDir.mkdirs()
-        data.meowInstance!!.start(configDir, this)
-        startVpn()
+        data.meowInstance!!.start(configDir, this) { data.stopGate.armed }
+        if (!data.stopGate.armed) startVpn()
     }
 
     override val isVpnService get() = true
@@ -246,6 +254,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
 
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(metered)
 
+        if (data.stopGate.armed) return
         val conn = builder.establish() ?: throw NullConnectionException()
         this.conn = conn
         // Records in the logbook which network the VPN sits on, and what the
@@ -271,15 +280,17 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         } else {
             null
         }
-        data.meowInstance!!.startTun2Socks(this, conn.fd)
+        if (!data.stopGate.armed) data.meowInstance!!.startTun2Socks(this, conn.fd)
     }
 
     override fun onDestroy() {
         val ownsEngine = data.stopGate.retire()
         if (ownsEngine) stopRunner()
         data.unregisterCloseReceiver()
+        data.dismissNotification()
         super.onDestroy()
-        data.closeWifiModes()
+        // Keep the Wi-Fi queue alive until the owner has detached.
+        if (!ownsEngine) data.closeWifiModes()
         data.binder.close()
     }
 }

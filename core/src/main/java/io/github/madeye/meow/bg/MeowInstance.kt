@@ -17,6 +17,7 @@ import io.github.madeye.meow.traffic.TrafficNetwork
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
@@ -97,7 +98,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
     // off the service's main thread so lifecycle callbacks remain responsive.
     // Await completion before establishing the TUN; cancellation still waits
     // for native startup to unwind before BaseService tears the engine down.
-    suspend fun start(configDir: File, context: Context) = withContext(Dispatchers.IO) {
+    suspend fun start(configDir: File, context: Context, stopping: () -> Boolean = { false }) = withContext(Dispatchers.IO) {
         // Seed the engine home dir with bundled GeoX databases so meow-rs
         // never has to reach the network on first start — the upstream
         // pre-VPN fetch in meow-config goes via raw github.com which is
@@ -126,6 +127,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         // Before the start, so the traffic ledger counts days in the
         // device's zone from its first flush.
         pushTimeZone()
+        if (stopping()) return@withContext
         val result = MeowCore.nativeStartEngine(
             "127.0.0.1:9090",
             ApiSecretStore.mint(),
@@ -210,13 +212,13 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         Timber.d("MeowInstance: tun2socks started")
     }
 
-    suspend fun stop() {
+    suspend fun stop() = stopAndCloseTun(::detach, MeowCore::nativeStopEngine, {}, {})
+
+    internal suspend fun detach() {
         wifiModes?.detach(engineSession)
         networks?.stop()
         networks = null
         meter = null
-        MeowCore.nativeStopEngine()
-        Timber.d("MeowInstance: engine stopped")
     }
 
     /** The session so far, or null until the engine is up. Any thread. */
@@ -238,5 +240,28 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         prevRx = rx
         lastUpdate = now
         return stats
+    }
+}
+
+// Enter NonCancellable before the first suspension. Only the native join
+// leaves Main. Never close a descriptor while the packet loop can use it.
+internal suspend fun stopAndCloseTun(
+    detach: suspend () -> Unit,
+    stop: () -> Unit,
+    close: () -> Unit,
+    clear: () -> Unit,
+) = withContext(NonCancellable) {
+    try {
+        try {
+            detach()
+        } finally {
+            withContext(Dispatchers.IO) { stop() }
+        }
+    } finally {
+        try {
+            close()
+        } finally {
+            clear()
+        }
     }
 }

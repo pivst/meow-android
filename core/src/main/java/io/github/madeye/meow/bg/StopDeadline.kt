@@ -7,6 +7,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 // Independent of Main and of the connecting coroutine. The winner owns the
 // terminal decision, including when cancellation races an already dequeued timer.
 internal class StopDeadline(timeoutMillis: Long, terminate: () -> Unit) {
+    // Mutated under the owner lock. Read by Main only after finish wins.
+    var restart = false
     private val pending = AtomicBoolean(true)
     private val timer = executor.schedule({
         if (pending.compareAndSet(true, false)) terminate()
@@ -41,7 +43,7 @@ internal class StopGate(private val owners: StopOwners = processOwners) {
     val armed: Boolean get() = pending != null
 
     fun claim(): Boolean = synchronized(owners) {
-        if (retired || pending != null || (owners.current != null && owners.current !== this)) return false
+        if (retired || pending != null || owners.current != null) return false
         owners.current = this
         true
     }
@@ -53,14 +55,27 @@ internal class StopGate(private val owners: StopOwners = processOwners) {
         owners.current === this
     }
 
-    fun arm(timeoutMillis: Long, terminate: () -> Unit): StopDeadline? = synchronized(owners) {
-        if (pending != null || (owners.current !== this && (retired || owners.current != null))) return null
-        owners.current = this
-        StopDeadline(timeoutMillis, terminate).also { pending = it }
+    fun arm(
+        timeoutMillis: Long,
+        restart: Boolean = false,
+        terminate: () -> Unit,
+    ): StopDeadline? = synchronized(owners) {
+        if (owners.current !== this) return null
+        // A stop or Binder revoke vetoes a reload even while Main is
+        // waiting for the join. No later reload may undo that decision.
+        pending?.let {
+            if (!restart) it.restart = false
+            return null
+        }
+        StopDeadline(timeoutMillis, terminate).also {
+            it.restart = restart
+            pending = it
+        }
     }
 
     fun finish(deadline: StopDeadline): Boolean = synchronized(owners) {
         if (owners.current !== this || pending !== deadline || !deadline.finish()) return false
+        if (retired) deadline.restart = false
         pending = null
         owners.current = null
         true

@@ -14,6 +14,7 @@ class StopDeadlineTest {
         }
         val termination = CountDownLatch(1)
         val gate = StopGate(StopOwners())
+        assertTrue(gate.claim())
         val deadline = gate.arm(20) { termination.countDown() }!!
         assertNull(gate.arm(60_000) { fail("duplicate stop") })
         val stop = async(start = CoroutineStart.UNDISPATCHED) {
@@ -63,6 +64,7 @@ class StopDeadlineTest {
         val next = StopGate(owners)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        assertTrue(old.claim())
         val deadline = old.arm(20) { entered.countDown(); release.await() }!!
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS))

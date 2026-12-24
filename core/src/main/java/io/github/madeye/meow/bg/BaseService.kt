@@ -91,6 +91,11 @@ object BaseService {
             (service as Context).unregisterReceiver(receiver)
         }
 
+        fun dismissNotification() {
+            notification?.destroy()
+            notification = null
+        }
+
         fun changeState(s: State, msg: String? = null) {
             if (state == s && msg == null) return
             binder.stateChanged(s, msg)
@@ -283,55 +288,40 @@ object BaseService {
                 // it would not bring it back either. Nothing will start behind
                 // the notification stopRunner kept for the restart, so drop it.
                 Timber.w(e, "restart refused")
-                data.notification?.destroy()
-                data.notification = null
+                data.dismissNotification()
             } catch (e: SecurityException) {
                 // A refused launch (see [VpnService.start]); not expected
                 // here, as :vpn is already running, but handled the same.
                 Timber.w(e, "restart refused")
-                data.notification?.destroy()
-                data.notification = null
+                data.dismissNotification()
             }
         }
 
-        suspend fun killProcesses(scope: CoroutineScope) {
-            data.meowInstance?.stop()
-            data.meowInstance = null
-        }
+        suspend fun killProcesses()
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
             val data = data
-            if (data.state == State.Stopping) return
             // onRevoke may run on Binder while Main is blocked in native code.
             // Arm before dispatch. Only :vpn owns this engine and its TUN.
-            val deadline = data.stopGate.arm(30_000L) {
+            val deadline = data.stopGate.arm(30_000L, restart) {
                 android.os.Process.killProcess(android.os.Process.myPid())
             } ?: return
             GlobalScope.launch(Dispatchers.Main.immediate) {
                 data.changeState(State.Stopping)
                 if (restart) data.notification?.showConnecting()
                 data.connectingJob?.cancelAndJoin()
-                this@Interface as Service
-                coroutineScope {
-                    killProcesses(this)
-                    data.unregisterCloseReceiver()
-                }
-                // A restart keeps the notification, and so the foreground:
-                // dropping it would flash it away and leave the next start to
-                // promote the service anew, which Android 12+ may refuse while
-                // the app is in the background. Otherwise it is torn down here
-                // rather than in the block above, which can suspend: a start
-                // arriving meanwhile is answered with this notification (see
-                // onStartCommand) and then ignored, so it must still be
-                // removed. Nothing suspends from here to Stopped.
-                if (!restart || data.stopGate.retired) {
-                    data.notification?.destroy()
-                    data.notification = null
-                }
+                val failure = runCatching { killProcesses() }.exceptionOrNull()
+                if (failure != null) Timber.w(failure, "VPN teardown failed")
+                data.unregisterCloseReceiver()
+                if (data.stopGate.retired) data.closeWifiModes()
+
+                // An expired owner stays fenced until process exit.
                 if (!data.stopGate.finish(deadline)) return@launch
-                data.changeState(State.Stopped, msg)
+                val restartNow = deadline.restart && failure == null
+                if (!restartNow) data.dismissNotification()
+                data.changeState(State.Stopped, failure?.localizedMessage ?: msg)
                 if (!data.stopGate.retired) {
-                    if (restart) startRunner() else stopSelf()
+                    if (restartNow) startRunner() else (this@Interface as Service).stopSelf()
                 }
             }
         }
@@ -388,6 +378,7 @@ object BaseService {
             data.changeState(State.Connecting)
             data.connectingJob = GlobalScope.launch(Dispatchers.Main.immediate) {
                 try {
+                    if (data.stopGate.armed) return@launch
                     preInit()
                     startProcesses()
                     ensureActive()
