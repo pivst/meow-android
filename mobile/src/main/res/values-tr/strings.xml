@@ -28,6 +28,7 @@
     <string name="home_connected">Bağlı</string>
     <string name="home_disconnecting">Bağlantı kesiliyor…</string>
     <string name="home_disconnected">Bağlantı kesildi</string>
+    <string name="vpn_tun_exit">VPN paket iletimi beklenmedik bir şekilde durdu.</string>
     <string name="home_reconnecting_profile">Güncellenen profille yeniden bağlanılıyor…</string>
     <string name="home_profile_rejected">Güncellenen profilde hatalar var — mevcut bağlantı korunuyor</string>
     <string name="home_start_refused">Android, VPN hizmetinin başlatılmasını reddetti. Uygulamanın arka plan kısıtlamalarını kontrol edin veya cihazı yeniden başlatın.</string>

@@ -58,9 +58,13 @@ internal class StopGate(private val owners: StopOwners = processOwners) {
     fun arm(
         timeoutMillis: Long,
         restart: Boolean = false,
+        tunExit: Boolean = false,
         terminate: () -> Unit,
     ): StopDeadline? = synchronized(owners) {
         if (owners.current !== this) return null
+        // A late worker exit must not cancel a pending reload, even if Main
+        // still says Connected or the watchdog has already won.
+        if (tunExit && (retired || pending != null)) return null
         // A stop or Binder revoke vetoes a reload even while Main is
         // waiting for the join. No later reload may undo that decision.
         pending?.let {

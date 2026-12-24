@@ -65,6 +65,7 @@ import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.ui.screens.networks.NetworksScreen
 import io.github.madeye.meow.ui.screens.networks.rememberWifiPermission
 import io.github.madeye.meow.bg.BaseService
+import io.github.madeye.meow.bg.VpnService
 import io.github.madeye.meow.traffic.TrafficGroup
 import io.github.madeye.meow.traffic.TrafficRow
 import io.github.madeye.meow.ui.components.MeowScaffold
@@ -159,6 +160,16 @@ fun MeowApp(
     val navController = rememberNavController()
     val snackbarHost = remember { SnackbarHostState() }
     ProfileReloadNotice(snackbarHost)
+    val tunExit = stringResource(R.string.vpn_tun_exit)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, tunExit) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            AppGraph.vpn.messages.collect { reason ->
+                // Other failures can include raw engine diagnostics.
+                if (reason == VpnService.TUN_EXIT_MESSAGE) snackbarHost.showSnackbar(tunExit)
+            }
+        }
+    }
 
     Box(
         // Exposes every Modifier.testTag as a resource-id in uiautomator dumps,

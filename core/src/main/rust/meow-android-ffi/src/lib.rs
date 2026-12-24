@@ -794,6 +794,7 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeStartTun2S
     vpn_service: JObject,
     fd: jint,
     dns_port: jint,
+    session: jlong,
 ) -> jint {
     logging::bridge_log(&format!(
         "nativeStartTun2Socks: fd={}, dns={}",
@@ -805,10 +806,30 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeStartTun2S
         return -1;
     }
 
+    // Capture this service, never look up whichever one is current at exit.
+    let (vm, service) = match (env.get_java_vm(), env.new_global_ref(&vpn_service)) {
+        (Ok(vm), Ok(service)) => (vm, service),
+        (Err(e), _) | (_, Err(e)) => {
+            set_error(format!("cannot register TUN exit callback: {e}"));
+            return -1;
+        }
+    };
+    let on_exit = move || {
+        let Ok(mut env) = vm.attach_current_thread() else {
+            logging::bridge_log("TUN exit: cannot attach to JVM");
+            return;
+        };
+        let args = [jni::objects::JValue::Long(session)];
+        if let Err(e) = env.call_method(&service, "onTunExit", "(J)V", &args) {
+            let _ = env.exception_clear();
+            logging::bridge_log(&format!("TUN exit callback failed: {e}"));
+        }
+    };
+
     // Lets tun2socks tag each connection with the app that opened it.
     owner::install(&mut env, &vpn_service);
 
-    match tun2socks::start(fd, dns_port as u16) {
+    match tun2socks::start_with_exit(fd, dns_port as u16, on_exit) {
         Ok(()) => {
             logging::bridge_log("nativeStartTun2Socks: started successfully");
             0

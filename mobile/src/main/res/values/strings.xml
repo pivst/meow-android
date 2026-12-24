@@ -39,6 +39,7 @@
     <string name="home_connected">Connected</string>
     <string name="home_disconnecting">Disconnecting…</string>
     <string name="home_disconnected">Disconnected</string>
+    <string name="vpn_tun_exit">VPN packet forwarding stopped unexpectedly.</string>
     <string name="home_reconnecting_profile">Reconnecting with the updated profile…</string>
     <string name="home_profile_rejected">Updated profile has errors — keeping the current connection</string>
     <string name="home_start_refused">Android refused to start the VPN service. Check the app\'s background restrictions or restart the device.</string>

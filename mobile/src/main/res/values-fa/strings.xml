@@ -36,6 +36,7 @@
     <string name="home_connected">متصل</string>
     <string name="home_disconnecting">در حال قطع اتصال…</string>
     <string name="home_disconnected">قطع شد</string>
+    <string name="vpn_tun_exit">ارسال بسته‌های داده از طریق VPN به‌طور غیرمنتظره متوقف شد.</string>
     <string name="home_reconnecting_profile">در حال اتصال دوباره با پروفایل به‌روزشده…</string>
     <string name="home_profile_rejected">پروفایل به‌روزشده خطا دارد؛ اتصال فعلی حفظ می‌شود</string>
     <string name="home_start_refused">اندروید اجازهٔ راه‌اندازی سرویس VPN را نداد. محدودیت‌های پس‌زمینهٔ برنامه را بررسی کنید یا دستگاه را دوباره راه‌اندازی کنید.</string>

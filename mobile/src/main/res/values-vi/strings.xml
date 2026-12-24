@@ -28,6 +28,7 @@
     <string name="home_connected">Đã kết nối</string>
     <string name="home_disconnecting">Đang ngắt kết nối…</string>
     <string name="home_disconnected">Đã ngắt kết nối</string>
+    <string name="vpn_tun_exit">Việc chuyển tiếp gói tin qua VPN đã dừng đột ngột.</string>
     <string name="home_reconnecting_profile">Đang kết nối lại bằng cấu hình đã cập nhật…</string>
     <string name="home_profile_rejected">Cấu hình đã cập nhật có lỗi — vẫn giữ kết nối hiện tại</string>
     <string name="home_start_refused">Android đã từ chối khởi động dịch vụ VPN. Hãy kiểm tra các hạn chế chạy nền của ứng dụng hoặc khởi động lại thiết bị.</string>

@@ -23,6 +23,7 @@ import android.net.VpnService as BaseVpnService
 
 class VpnService : BaseVpnService(), BaseService.Interface {
     companion object {
+        const val TUN_EXIT_MESSAGE = "VPN packet forwarding stopped unexpectedly"
         private const val VPN_MTU = 1500
         private const val PRIVATE_VLAN4_CLIENT = "172.19.0.1"
         internal const val VPN_DNS_SERVER = "172.19.0.2"
@@ -69,6 +70,14 @@ class VpnService : BaseVpnService(), BaseService.Interface {
     override val tag: String get() = "MeowVpnService"
     override fun createNotification(): ServiceNotification =
         ServiceNotification(this, "service-vpn")
+
+    // The binder scope runs on Main and is cancelled on destruction.
+    private val tunExit = TunExit(data.binder, { data.state == BaseService.State.Connected }) {
+        stopRunner(msg = TUN_EXIT_MESSAGE, tunExit = true)
+    }
+
+    // Called by name over JNI.
+    fun onTunExit(session: Long) = tunExit.report(session)
 
     private var conn: ParcelFileDescriptor? = null
     private var protectorInstalled = false
@@ -280,7 +289,7 @@ class VpnService : BaseVpnService(), BaseService.Interface {
         } else {
             null
         }
-        if (!data.stopGate.armed) data.meowInstance!!.startTun2Socks(this, conn.fd)
+        if (!data.stopGate.armed) data.meowInstance!!.startTun2Socks(this, conn.fd, tunExit.start())
     }
 
     override fun onDestroy() {

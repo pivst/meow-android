@@ -119,7 +119,16 @@ fn warn_capped(slot: &AtomicU64, msg: &str) {
     }
 }
 
-pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
+#[cfg(test)]
+fn start(fd: i32, dns_port: u16) -> Result<(), String> {
+    start_with_exit(fd, dns_port, || {})
+}
+
+pub fn start_with_exit(
+    fd: i32,
+    _dns_port: u16,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     // Serialize publication with stop: a successful start always has a join
     // handle before a host stop can return and close its fd.
     let mut task = TUN2SOCKS_TASK.lock();
@@ -143,7 +152,11 @@ pub fn start(fd: i32, _dns_port: u16) -> Result<(), String> {
         if let Err(e) = run_tun2socks(fd).await {
             logging::bridge_log(&format!("tun2socks error: {}", e));
         }
-        TUN2SOCKS_STOP_REQUESTED.store(false, Ordering::SeqCst);
+        // The callback belongs to this start. Never take the task lock
+        // here: the stop caller may be joining us.
+        if !TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
+            on_exit();
+        }
         TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
         logging::bridge_log("tun2socks exited");
     });
@@ -379,7 +392,10 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
             loop {
                 let n = unsafe { libc::read(fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
                 if n <= 0 {
-                    finish_tun_read(&mut ready, (n < 0).then(io::Error::last_os_error));
+                    let error = (n < 0).then(io::Error::last_os_error);
+                    if !finish_tun_read(&mut ready, error) {
+                        return;
+                    }
                     break;
                 }
                 let n = n as usize;
@@ -440,17 +456,18 @@ async fn run_tun2socks(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+// Retry an interrupt without losing the readable edge. A drained fd needs
+// another edge. EOF and terminal errors retire the reader and its session.
 fn finish_tun_read(
     ready: &mut tokio::io::unix::AsyncFdReadyGuard<'_, RawFd>,
     error: Option<io::Error>,
-) {
-    if error.is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) {
-        // No packet was consumed. Keep the current edge and let the outer
-        // select recheck stop before retrying a possibly repeated interrupt.
-        ready.retain_ready();
-    } else {
-        ready.clear_ready();
+) -> bool {
+    match error.map(|e| e.kind()) {
+        Some(io::ErrorKind::Interrupted) => ready.retain_ready(),
+        Some(io::ErrorKind::WouldBlock) => ready.clear_ready(),
+        _ => return false,
     }
+    true
 }
 
 async fn send_ingress(
@@ -1235,6 +1252,53 @@ mod tests {
 
         assert!(finished.load(Ordering::SeqCst));
         TUN2SOCKS_STOP_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn tun_exit_reports_eof_once_and_never_reports_requested_stop() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let _serial = SERIAL.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tun, peer) = UnixStream::pair().unwrap();
+        let old = tx.clone();
+        start_with_exit(tun.as_raw_fd(), 0, move || old.send(1).unwrap()).unwrap();
+        stop();
+
+        let (next, writer) = UnixStream::pair().unwrap();
+        start_with_exit(next.as_raw_fd(), 0, move || tx.send(2).unwrap()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        let report = rx.recv_timeout(Duration::from_secs(2));
+        stop();
+        assert_eq!(report, Ok(2));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tun_exit_can_post_while_stop_joins() {
+        use std::os::fd::AsRawFd;
+        let _serial = SERIAL.lock();
+        let (tun, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (post, main) = std::sync::mpsc::channel();
+        start_with_exit(tun.as_raw_fd(), 0, move || {
+            entered.send(()).unwrap();
+            // Force stop to race delivery. Posting must not need the task lock
+            // or wait for the service to handle the message.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            post.send(TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst))
+                .unwrap();
+        })
+        .unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let posted = ready.recv_timeout(Duration::from_secs(2));
+        stop();
+        assert!(posted.is_ok());
+        assert_eq!(main.try_recv(), Ok(true));
     }
 
     /// A session on one end of a datagram socketpair, which keeps packet

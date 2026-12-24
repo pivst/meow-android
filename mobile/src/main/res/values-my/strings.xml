@@ -33,6 +33,7 @@
     <string name="home_connected">ချိတ်ဆက်ထားသည်</string>
     <string name="home_disconnecting">ချိတ်ဆက်မှု ဖြတ်နေသည်…</string>
     <string name="home_disconnected">ချိတ်ဆက်မှု ဖြတ်ထားသည်</string>
+    <string name="vpn_tun_exit">VPN မှတစ်ဆင့် ဒေတာပက်ကက်များ ပို့ဆောင်မှု မမျှော်လင့်ဘဲ ရပ်သွားသည်။</string>
     <string name="home_reconnecting_profile">အပ်ဒိတ်ထားသော ပရိုဖိုင်ဖြင့် ပြန်ချိတ်ဆက်နေသည်…</string>
     <string name="home_profile_rejected">အပ်ဒိတ်ထားသော ပရိုဖိုင်တွင် အမှားရှိသည် — လက်ရှိ ချိတ်ဆက်မှုကို ဆက်သုံးနေသည်</string>
     <string name="home_start_refused">Android က VPN ဝန်ဆောင်မှုကို စတင်ခွင့်မပြုပါ။ အက်ပ်၏ နောက်ခံ ကန့်သတ်ချက်များကို စစ်ဆေးပါ သို့မဟုတ် စက်ကို ပြန်စတင်ပါ။</string>

@@ -204,8 +204,8 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
     /** Whether the started engine's IPv6 switch lets the VPN carry IPv6. */
     fun tunIpv6(): Boolean = MeowCore.nativeTunIpv6()
 
-    fun startTun2Socks(vpnService: android.net.VpnService, fd: Int) {
-        val result = MeowCore.nativeStartTun2Socks(vpnService, fd, 1053)
+    fun startTun2Socks(vpnService: android.net.VpnService, fd: Int, session: Long) {
+        val result = MeowCore.nativeStartTun2Socks(vpnService, fd, 1053, session)
         if (result != 0) {
             throw RuntimeException("Failed to start tun2socks: ${MeowCore.nativeGetLastError()}")
         }

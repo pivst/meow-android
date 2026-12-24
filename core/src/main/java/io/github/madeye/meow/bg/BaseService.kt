@@ -299,11 +299,11 @@ object BaseService {
 
         suspend fun killProcesses()
 
-        fun stopRunner(restart: Boolean = false, msg: String? = null) {
+        fun stopRunner(restart: Boolean = false, msg: String? = null, tunExit: Boolean = false) {
             val data = data
             // onRevoke may run on Binder while Main is blocked in native code.
             // Arm before dispatch. Only :vpn owns this engine and its TUN.
-            val deadline = data.stopGate.arm(30_000L, restart) {
+            val deadline = data.stopGate.arm(30_000L, restart, tunExit) {
                 android.os.Process.killProcess(android.os.Process.myPid())
             } ?: return
             GlobalScope.launch(Dispatchers.Main.immediate) {

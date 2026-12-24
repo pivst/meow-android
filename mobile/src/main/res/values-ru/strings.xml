@@ -28,6 +28,7 @@
     <string name="home_connected">Подключено</string>
     <string name="home_disconnecting">Отключение…</string>
     <string name="home_disconnected">Отключено</string>
+    <string name="vpn_tun_exit">Пересылка пакетов через VPN неожиданно остановилась.</string>
     <string name="home_reconnecting_profile">Переподключение с обновлённым профилем…</string>
     <string name="home_profile_rejected">В обновлённом профиле есть ошибки — текущее подключение сохранено</string>
     <string name="home_start_refused">Android не позволил запустить службу VPN. Проверьте фоновые ограничения приложения или перезагрузите устройство.</string>

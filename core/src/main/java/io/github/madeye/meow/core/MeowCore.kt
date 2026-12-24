@@ -47,7 +47,7 @@ object MeowCore {
     external fun nativeStopEngine()
     external fun nativeInstallVpnProtector(vpnService: Any): Boolean
     external fun nativeClearVpnProtector()
-    external fun nativeStartTun2Socks(vpnService: Any, fd: Int, dnsPort: Int): Int
+    external fun nativeStartTun2Socks(vpnService: Any, fd: Int, dnsPort: Int, session: Long): Int
     external fun nativeIsRunning(): Boolean
     external fun nativeGetUploadTraffic(): Long
     external fun nativeGetDownloadTraffic(): Long
