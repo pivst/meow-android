@@ -95,3 +95,7 @@ mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
 [dev-dependencies]
 async-trait = "0.1"
 smol_str = "0.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
