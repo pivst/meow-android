@@ -365,7 +365,10 @@ async fn start_engine_async(
     // `update_routing` (provider nodes resolve `dialer-proxy` against it),
     // then publish the routing table in one step.
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+    );
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
@@ -452,6 +455,7 @@ async fn start_engine_async(
             config.provider_dialer_registry.clone(),
             // Android has no NTP supervisor to reconcile on API commits.
             None,
+            Arc::clone(&config.listeners.lan_acl_slot),
         );
         handles.push(tokio::spawn(async move {
             if let Err(e) = api_server.run().await {

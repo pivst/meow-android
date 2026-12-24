@@ -7,11 +7,11 @@ Once a change lands upstream it no longer counts as fork-only.
 
 What the fork adds:
 
-- **TUN and UDP:** per-flow UDP ordering, bounded queues retired on flush, DNS after IP reassembly, TCP DNS through the shared resolver and writer backpressure ([#165](https://github.com/meow-rs/meow-android/pull/165) and follow-ups).
+- **TUN and UDP:** extends upstream [#165](https://github.com/meow-rs/meow-android/pull/165) with two-burst queues, DNS after IP reassembly, TCP DNS through the shared resolver and writer backpressure.
 - **Networks:** follows Android's own network selection. Optional per-Wi-Fi route modes, for example Direct at home and Rule elsewhere. Optional DNS from the active network ([#166](https://github.com/meow-rs/meow-android/pull/166), [#167](https://github.com/meow-rs/meow-android/pull/167)).
 - **VPN start and stop:** bounded stop, cancel while connecting, no connected state after a cancel, and connections closed on stop.
-- **Other:** proxy groups follow the running profile, relative provider paths are validated and the APK ABI filters match the native build.
-- **Engine:** meow-rs v0.32.0 with network-scoped DNS, egress counters and the merged [TIME_WAIT fix](https://github.com/meow-rs/meow-rs/pull/1200), via [pivst/meow-rs `integration`](https://github.com/pivst/meow-rs/tree/integration).
+- **Other:** relative provider paths are validated and the APK ABI filters match the native build.
+- **Engine:** meow-rs v0.33.3 with network-scoped DNS, egress counters and the merged [TIME_WAIT fix](https://github.com/meow-rs/meow-rs/pull/1200), via [pivst/meow-rs `integration`](https://github.com/pivst/meow-rs/tree/integration).
 
 The fork publishes no release builds. Build from source as described below. The application ID is unchanged and the signature differs, so uninstall other Meow builds first. The download links below are upstream's.
 
