@@ -54,6 +54,8 @@
     <!-- Proxy groups -->
     <string name="proxy_groups_title">ပရောက်စီအုပ်စုများ</string>
     <string name="proxy_no_groups">ပရောက်စီအုပ်စု မတွေ့ပါ။</string>
+    <string name="proxy_groups_refresh_failed">ပရောက်စီအုပ်စုများကို ဖွင့်မရပါ။</string>
+    <string name="proxy_groups_refresh_stale">ပြန်လည်ရယူမရပါ။ နောက်ဆုံးသိထားသော ပရောက်စီအုပ်စုများကို ပြနေသည်။</string>
     <string name="proxy_no_subscription_hint">စာရင်းသွင်းမှု ရွေးမထားပါ။\nပင်မ တဘ်တွင် ထည့်ပါ။</string>
     <string name="proxy_groups_disconnected">ပရောက်စီအုပ်စုများ ကြည့်ရန် ပင်မ တဘ်တွင် VPN ချိတ်ဆက်ပါ။</string>
     <string name="proxy_groups_connecting">ချိတ်ဆက်နေသည် — အင်ဂျင် စတင်ပြီးနောက် အုပ်စုများ ပေါ်လာမည်။</string>
@@ -384,10 +386,4 @@
     <string name="proxy_servers_no_matches">ကိုက်ညီသော ပရောက်စီဆာဗာ မရှိပါ။</string>
     <string name="proxy_servers_node_count">Node %1$d ခု</string>
     <string name="proxy_edit_discard_changes">မသိမ်းရသေးသော ပြောင်းလဲမှုများကို ပယ်ဖျက်မလား?</string>
-    <string name="proxy_groups_loading">Loading proxy groups…</string>
-    <string name="proxy_groups_load_failed">Could not load proxy groups. Retry when the controller is available.</string>
-    <string name="proxy_groups_stale">Refresh failed. Showing the last successful list; it may be out of date.</string>
-    <string name="proxy_groups_selection_failed">Could not confirm the selection. Refresh to check the current node.</string>
-    <string name="proxy_groups_retry">Retry</string>
-    <string name="proxy_groups_waiting_profile">Waiting for the selected profile to become active. Node selection is paused.</string>
 </resources>

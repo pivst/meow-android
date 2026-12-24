@@ -160,7 +160,7 @@ object BaseService {
                 val stats = instance.requestTrafficUpdate()
                 broadcast { item ->
                     if (bandwidthListeners.contains(item.asBinder())) {
-                        item.trafficUpdated(instance.profile.id, stats)
+                        item.trafficUpdated(0, stats)
                     }
                 }
             }

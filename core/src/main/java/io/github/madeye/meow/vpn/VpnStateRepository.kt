@@ -10,6 +10,7 @@ import io.github.madeye.meow.net.ProxyProbeTransport
 import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.preference.WifiModeState
 import io.github.madeye.meow.utils.Action
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -42,16 +44,20 @@ class VpnStateRepository(
      */
     private val recordDispatcher = Dispatchers.IO.limitedParallelism(1)
 
+    private val connectedSession = AtomicBoolean(false)
+
     private val _state = MutableStateFlow(BaseService.State.Idle)
     val state: StateFlow<BaseService.State> = _state.asStateFlow()
 
+    /**
+     * Bumped once per transition into [BaseService.State.Connected] so collectors
+     * observe restarts even if intermediate states are conflated by [state].
+     */
+    private val _sessionGeneration = MutableStateFlow(0L)
+    val sessionGeneration: StateFlow<Long> = _sessionGeneration.asStateFlow()
+
     private val _traffic = MutableStateFlow(TrafficStats())
     val traffic: StateFlow<TrafficStats> = _traffic.asStateFlow()
-
-    // Identity from the running service's existing traffic callback, not Room's
-    // selected row (which may be waiting for validation/reload).
-    private val _runningProfileId = MutableStateFlow<Long?>(null)
-    val runningProfileId: StateFlow<Long?> = _runningProfileId.asStateFlow()
 
     private val _profileName = MutableStateFlow("")
     val profileName: StateFlow<String> = _profileName.asStateFlow()
@@ -79,9 +85,15 @@ class VpnStateRepository(
      * the app is backgrounded, in which case the last state we saw is stale.
      */
     fun refresh() {
-        val state = connection.serviceState
-        if (state != BaseService.State.Connected) _runningProfileId.value = null
-        _state.value = state
+        val current = connection.serviceState
+        _state.value = current
+        if (current == BaseService.State.Connected) {
+            if (connectedSession.compareAndSet(false, true)) {
+                _sessionGeneration.update { it + 1 }
+            }
+        } else {
+            connectedSession.set(false)
+        }
     }
 
     fun requestStop(context: Context) {
@@ -89,15 +101,20 @@ class VpnStateRepository(
     }
 
     override fun stateChanged(state: BaseService.State, profileName: String, msg: String?) {
-        if (state != BaseService.State.Connected) _runningProfileId.value = null
         _state.value = state
         if (profileName.isNotEmpty()) _profileName.value = profileName
-        if (state == BaseService.State.Connected) recorder.reset()
+        if (state == BaseService.State.Connected) {
+            if (connectedSession.compareAndSet(false, true)) {
+                _sessionGeneration.update { it + 1 }
+            }
+            recorder.reset()
+        } else {
+            connectedSession.set(false)
+        }
         if (!msg.isNullOrEmpty()) _messages.tryEmit(msg)
     }
 
     override fun trafficUpdated(profileId: Long, stats: TrafficStats) {
-        if (_state.value == BaseService.State.Connected) _runningProfileId.value = profileId.takeIf { it > 0 }
         _traffic.value = stats
         scope.launch(recordDispatcher) { recorder.record(stats) }
     }

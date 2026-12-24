@@ -780,6 +780,12 @@ async fn dispatch_udp(
             owner::lookup(owner::IPPROTO_UDP, src, dst).await,
         );
 
+        // As before handle_udp, check again after waiting for setup and
+        // owner lookup. A retired packet must not start a new route.
+        if flush.is_flushed() {
+            return None;
+        }
+
         // The app tuple is the NAT key even when FakeIP becomes a hostname.
         // Keep name-capable outbounds on that hostname without a local query.
         let hosts_override = if metadata.domain_udp_target().is_some() {
@@ -820,6 +826,9 @@ async fn dispatch_udp(
             UsingProxy::new(resolved.adapter.as_ref(), &metadata)
         );
         let proxy = resolved.adapter.as_ref();
+        if flush.is_flushed() {
+            return None;
+        }
         let dial = if hosts_override {
             let mut lease = meow_proxy::group::UdpSelectionLease::default();
             lease
@@ -1690,7 +1699,7 @@ mod tests {
         ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
             let conn = self.direct.dial_udp(metadata).await?;
             self.bound.send(conn.local_addr()?).unwrap();
-            // Hold the real DIRECT socket open before handle_udp can publish
+            // Hold the real DIRECT socket open before dispatch_udp can publish
             // it in the NAT table. The test releases all dials together.
             let _ = self.release.acquire().await;
             if let Some(progress) = &self.reply_progress {
@@ -1859,6 +1868,41 @@ mod tests {
         assert!(PendingDatagram::admit(Vec::with_capacity(UDP_MIN_CHARGE + 1), &budget).is_none());
         drop(large);
         assert_eq!(budget.available_permits(), 3 * UDP_MIN_CHARGE);
+    }
+
+    #[test]
+    fn udp_flush_during_setup_prevents_dial_without_worker_cancellation() {
+        let _serial = SERIAL.lock();
+        let _tun = UdpTun::start();
+        let (dials, release) = gate_direct(None);
+        release.close();
+        let tunnel = engine::tunnel().unwrap();
+        crate::get_runtime().block_on(async {
+            let (reply_tx, _replies) = mpsc::channel(1);
+            let udp = UdpDispatch {
+                queues: Mutex::new(HashMap::new()),
+                budget: Arc::new(Semaphore::new(UDP_QUEUE_BYTES)),
+                setups: Semaphore::new(0),
+                reply_tx,
+                reply_readers: Arc::new(Mutex::new(HashMap::new())),
+                reply_tasks: FlowTasks::default(),
+            };
+            let key = (
+                "172.19.0.2:40000".parse().unwrap(),
+                "127.0.0.1:12345".parse().unwrap(),
+            );
+            let packet = PendingDatagram::admit(vec![1], &udp.budget).unwrap();
+            // Poll dispatch directly so the worker's biased select cannot
+            // mask a missing flush check between setup and dial.
+            let pending = dispatch_udp(packet, key, &udp, tunnel.inner());
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tunnel.close_all_udp_sessions();
+            udp.setups.add_permits(1);
+            assert!(pending.await.is_none());
+            assert!(dials.try_recv().is_err());
+            assert!(!tunnel.inner().nat_table.contains_key(&key));
+        });
     }
 
     #[test]

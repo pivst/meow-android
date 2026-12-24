@@ -39,7 +39,6 @@ android {
 
     defaultConfig {
         applicationId = "io.github.madeye.meow"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Dependency AARs also contain native libraries. Keep their packaged
         // ABIs aligned with the requested Rust engine instead of advertising
         // architectures that have no libmeow_android_ffi.so.
@@ -115,7 +114,6 @@ dependencies {
     implementation(libs.camera.compose)
     implementation(libs.camera.lifecycle)
 
-    testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.compose.ui.test.junit4)
