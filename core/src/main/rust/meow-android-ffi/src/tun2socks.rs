@@ -623,6 +623,9 @@ async fn dispatch_tcp_with_tunnel(
     tracing::debug!("tun2socks: dispatch {} -> {}", src_addr, dst_addr);
 
     let inner = tunnel.inner().clone();
+    let Some(observation) = tcp_observation(&inner) else {
+        return;
+    };
     let mut metadata = flow_metadata(&inner, Network::Tcp, src_addr, dst_addr);
     apply_owner(
         &mut metadata,
@@ -630,8 +633,30 @@ async fn dispatch_tcp_with_tunnel(
     );
 
     let proxy_conn: Box<dyn ProxyConn> = Box::new(NetstackConn(stream));
-    meow_tunnel::tcp::handle_tcp(&inner, proxy_conn, metadata).await;
+    relay_tcp(&inner, proxy_conn, metadata, observation).await;
     tracing::debug!("tun2socks: flow done {} -> {}", src_addr, dst_addr);
+}
+
+// Snapshot before reverse lookup. A portal address can also belong to an
+// ordinary origin, and owner lookup can span the end of Global mode.
+fn tcp_observation(inner: &TunnelInner) -> Option<watch::Receiver<u64>> {
+    let engine = crate::ENGINE.lock();
+    let state = engine.as_ref()?;
+    std::ptr::eq(inner, state.tunnel.inner().as_ref()).then(|| state.observation.subscribe())
+}
+
+async fn relay_tcp(
+    inner: &TunnelInner,
+    conn: Box<dyn ProxyConn>,
+    md: Metadata,
+    mut observation: watch::Receiver<u64>,
+) {
+    let forced = md.special_proxy() == "DIRECT";
+    tokio::select! {
+        biased;
+        _ = observation.changed(), if forced => {},
+        _ = meow_tunnel::tcp::handle_tcp(inner, conn, md) => {},
+    }
 }
 
 fn flow_metadata(
@@ -2689,6 +2714,58 @@ mod tests {
         apply_owner(&mut untouched, None);
         assert_eq!(untouched.uid, None);
         assert!(untouched.process.is_empty());
+    }
+
+    #[test]
+    fn shared_ip_crosses_global_exit() {
+        use meow_common::TunnelMode::Rule;
+        use tokio::net::{TcpListener, TcpStream};
+        let _serial = SERIAL.lock();
+        let _engine = crate::test_support::start(
+            "mode: global\ndns: {nameserver: [127.0.0.1]}\nrules: ['MATCH,REJECT']",
+            engine::DnsUpstreams::Profile,
+            "shared-ip",
+        );
+        let id = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        let tunnel = engine::tunnel().unwrap();
+        crate::get_runtime().block_on(async {
+            let inner = tunnel.inner();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = listener.local_addr().unwrap();
+            tunnel.resolver().preload_cache(
+                "wiportal.wiwide.com",
+                &[dst.ip()],
+                Duration::from_secs(60),
+            );
+            let open = || async {
+                let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let app = TcpStream::connect(inbound.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (conn, src) = inbound.accept().await.unwrap();
+                let observation = tcp_observation(inner).unwrap();
+                let md = flow_metadata(inner, Network::Tcp, src, dst);
+                assert_eq!(md.special_proxy(), "DIRECT");
+                (app, relay_tcp(inner, Box::new(conn), md, observation))
+            };
+            let (_app, stable) = open().await;
+            tokio::pin!(stable);
+            let _peer = tokio::select! {
+                _ = &mut stable => panic!("stable portal was dropped"),
+                accepted = listener.accept() => accepted.unwrap(),
+            };
+            // Owner lookup pauses another flow after the shared address
+            // has been labeled DIRECT, before kernel admission.
+            let (_second, stale) = open().await;
+            crate::leave_wifi(id, Rule, true);
+            tokio::select! {
+                biased;
+                accepted = listener.accept() => panic!("stale portal accepted: {accepted:?}"),
+                _ = stale => {}
+            }
+            stable.await;
+            assert_eq!(tunnel.statistics().active_connection_count(), 0);
+        });
     }
 
     #[test]

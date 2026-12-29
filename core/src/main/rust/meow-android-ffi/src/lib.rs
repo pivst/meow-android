@@ -107,7 +107,7 @@ where
 
 pub(crate) struct EngineState {
     session_id: u64,
-    observation: u64,
+    observation: tokio::sync::watch::Sender<u64>,
     force_repair: bool,
     raw_config: Arc<RwLock<meow_config::raw::RawConfig>>,
     pub(crate) tunnel: Tunnel,
@@ -543,7 +543,7 @@ async fn start_engine_async(
     // Last: a start that fails from here on is recorded as a failed stop.
     meow_common::logbook::engine_started(&config_source);
     Ok(EngineState {
-        observation: 0,
+        observation: tokio::sync::watch::channel(0).0,
         force_repair: false,
         session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         raw_config,
@@ -705,7 +705,7 @@ mod wifi_tests;
 
 impl EngineState {
     fn current(&self, session: u64, observed: u64) -> bool {
-        self.session_id == session && self.observation == observed
+        self.session_id == session && *self.observation.borrow() == observed
     }
 
     fn publish_mode(&self, mode: TunnelMode, force: bool) -> Option<(usize, usize)> {
@@ -727,7 +727,7 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     // before repair. Keep the obligation across successive leaves.
     let lane = meow_api::routes::CONFIG_MUTATION.try_lock();
     state.force_repair |= lane.is_err();
-    state.observation += 1;
+    state.observation.send_modify(|n| *n += 1);
     system_dns::install(Some(state), &[]);
     let overlay = state.live_dns.wifi_active();
     state.live_dns.set_wifi(&state.tunnel, None);
@@ -736,7 +736,8 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
         outbound::handover(state, retired);
     }
     protect::PIN.store(0, Ordering::Release);
-    state.observation
+    let stamp = *state.observation.borrow();
+    stamp
 }
 
 #[no_mangle]
@@ -790,7 +791,14 @@ fn apply_pinned(
         if pin != 0 {
             protect::PIN.store(pin, Ordering::Release);
         }
-        state.publish_mode(mode, state.force_repair || changed);
+        if state
+            .publish_mode(mode, state.force_repair || changed)
+            .is_some()
+        {
+            // Mode changes also invalidate forced routes without making later
+            // observations of this same network stale.
+            state.observation.send_modify(|_| {});
+        }
         if pin == 0 {
             protect::PIN.store(0, Ordering::Release);
         }
