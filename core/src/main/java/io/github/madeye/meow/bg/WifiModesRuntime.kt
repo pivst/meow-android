@@ -127,7 +127,7 @@ internal class WifiModesRuntime(
         networkChanged: (Network?, NetworkCapabilities?) -> Unit,
     ) = submit(Unit) { done ->
         session = Session(id, 0, profileMode, networkChanged)
-        deliverDns(true)
+        if (physical?.network != null) deliverDns(true)
         networkChanged(physical?.network, physical?.capabilities)
         observe(done = { done.complete(Unit) })
     }
