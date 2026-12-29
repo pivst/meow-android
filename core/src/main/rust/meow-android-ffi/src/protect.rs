@@ -8,6 +8,25 @@
 //! upstream meow-common; this module compiles to no-op stubs elsewhere
 //! so the cdylib still type-checks against the host target.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// One protector serves the running engine. Never take ENGINE from a dial.
+pub(super) static PIN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn protect_and_bind(
+    fd: i32,
+    protect: impl FnOnce(i32) -> std::io::Result<()>,
+    bind: impl FnOnce(u64, i32) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let network = PIN.load(Ordering::Acquire);
+    protect(fd)?;
+    if network != 0 {
+        bind(network, fd)?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "android")]
 mod inner {
     use jni::objects::GlobalRef;
@@ -33,6 +52,16 @@ mod inner {
 
     impl SocketProtector for VpnSocketProtector {
         fn protect(&self, fd: RawFd) -> std::io::Result<()> {
+            super::protect_and_bind(
+                fd,
+                |fd| self.bypass(fd),
+                |network, fd| super::wifi::NetworkSockets(network).bind_network(fd),
+            )
+        }
+    }
+
+    impl VpnSocketProtector {
+        fn bypass(&self, fd: RawFd) -> std::io::Result<()> {
             let mut env = self.jvm.attach_current_thread().map_err(|e| {
                 std::io::Error::other(format!("VpnService.protect: JNI attach failed: {e}"))
             })?;
@@ -94,9 +123,8 @@ pub fn clear() {
     inner::clear();
 }
 
-/// The system nameserver is the only client scoped to this specific physical
-/// network. The service's existing global protection still covers profile
-/// DNS and all other outbounds.
+/// Keep the scoped resolver tied to its original network even when an
+/// outstanding lookup finishes after the general pin has changed.
 pub(crate) fn wifi_socket_factory(
     network: u64,
 ) -> Option<std::sync::Arc<dyn meow_dns::SocketFactory>> {
@@ -127,7 +155,7 @@ mod wifi {
     pub(super) struct NetworkSockets(pub u64);
 
     impl NetworkSockets {
-        fn bind_network(&self, fd: RawFd) -> io::Result<()> {
+        pub(super) fn bind_network(&self, fd: RawFd) -> io::Result<()> {
             // SAFETY: fd is a live, unconnected socket owned by the caller.
             if unsafe { android_setsocknetwork(self.0, fd) } == 0 {
                 Ok(())

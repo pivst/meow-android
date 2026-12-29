@@ -1571,6 +1571,7 @@ mod tests {
         let (names, metadata) = std::sync::mpsc::channel();
         let dial = Arc::new(meow_config::proxy_parser::WrappedProxy::new(Box::new(
             NameDial {
+                resets: Arc::default(),
                 direct: Arc::clone(&proxies["DIRECT"]),
                 names,
             },
@@ -1636,13 +1637,65 @@ mod tests {
         assert_ne!(associations[0], associations[1]);
     }
 
+    #[test]
+    fn pinned_udp_reuses_only_within_a_network_and_resets_pools_once() {
+        use meow_common::TunnelMode::{Direct, Rule};
+        let _serial = SERIAL.lock();
+        let tun = UdpTun::start();
+        let id = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        let tunnel = engine::tunnel().unwrap();
+        let route = tunnel.route_snapshot();
+        let mut proxies = route.proxies.as_ref().clone();
+        let resets = Arc::new(AtomicU64::new(0));
+        proxies.insert(
+            "pool".into(),
+            Arc::new(meow_config::proxy_parser::WrappedProxy::new(Box::new(
+                NameDial {
+                    resets: resets.clone(),
+                    direct: proxies["DIRECT"].clone(),
+                    names: std::sync::mpsc::channel().0,
+                },
+            ))),
+        );
+        tunnel.update_proxies(proxies, route.dialer_registry.clone());
+        let remote = udp_remote();
+        let pair = |n| {
+            tun.send(&remote, n);
+            let (first, peer) = recv_sequence(&remote).unwrap();
+            assert_eq!(first, n);
+            tun.send(&remote, n + 1);
+            assert_eq!(recv_sequence(&remote).unwrap(), (n + 1, peer));
+            let table = &tunnel.inner().nat_table;
+            assert_eq!(table.len(), 1);
+            table.iter().next().unwrap().value().clone()
+        };
+        assert!(crate::apply_wifi(id, 0, Direct, 41, vec![]));
+        let first = pair(1);
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+        let next = crate::leave_wifi(id, Rule, true);
+        assert!(tunnel.inner().nat_table.is_empty());
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        let second = pair(3);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(crate::apply_wifi(id, next, Rule, 0, vec![]));
+        assert!(Arc::ptr_eq(&second, &pair(5)));
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        crate::leave_wifi(id, Rule, true);
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert!(tunnel.inner().nat_table.is_empty());
+    }
+
     struct NameDial {
+        resets: Arc<AtomicU64>,
         direct: Arc<dyn meow_common::Proxy>,
         names: std::sync::mpsc::Sender<(String, Option<std::net::IpAddr>)>,
     }
 
     #[async_trait::async_trait]
     impl meow_common::ProxyAdapter for NameDial {
+        fn reset_sessions(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
         fn name(&self) -> &str {
             self.direct.name()
         }

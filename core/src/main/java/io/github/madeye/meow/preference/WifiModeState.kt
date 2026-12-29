@@ -21,6 +21,10 @@ data class WifiModeState(
     val modeApplied: Boolean = true,
     val privateDnsProvider: String? = null,
 ) {
+    fun pinHandle(handle: Long): Long =
+        if (wifi && generation != null && config.enabled && mode == RouteMode.Direct &&
+            (overrideMode == RouteMode.Direct || matched?.routeMode == RouteMode.Direct)) handle else 0L
+
     fun dnsHandle(api: Int, handle: Long): Long =
         if (api >= 29 && mode == RouteMode.Direct && matched?.usesWifiDns == true) handle else 0L
 

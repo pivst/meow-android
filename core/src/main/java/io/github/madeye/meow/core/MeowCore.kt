@@ -40,7 +40,7 @@ object MeowCore {
     external fun nativeEngineSession(): Long
     external fun nativeEngineMode(): String?
     external fun nativeLeaveWifi(session: Long, baseMode: String, networkChanged: Boolean): Long
-    external fun nativeSetWifiMode(session: Long, observed: Long, mode: String, network: Long, servers: String): Boolean
+    external fun nativeSetWifiMode(session: Long, observed: Long, mode: String, pin: Long, dnsHandle: Long, servers: String): Boolean
 
     /** The running engine's API secret; empty when it is stopped or has none. */
     external fun nativeApiSecret(): String?

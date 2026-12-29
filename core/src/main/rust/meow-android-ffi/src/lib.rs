@@ -731,10 +731,11 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     system_dns::install(Some(state), &[]);
     let overlay = state.live_dns.wifi_active();
     state.live_dns.set_wifi(&state.tunnel, None);
-    let retired = state.publish_mode(base, overlay);
+    let retired = state.publish_mode(base, overlay || protect::PIN.load(Ordering::Acquire) != 0);
     if moved {
         outbound::handover(state, retired);
     }
+    protect::PIN.store(0, Ordering::Release);
     state.observation
 }
 
@@ -755,10 +756,22 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeLeaveWifi(
     leave_wifi(session as u64, mode, moved != JNI_FALSE) as jlong
 }
 
+#[cfg(test)]
 fn apply_wifi(
     session: u64,
     observed: u64,
     mode: TunnelMode,
+    network: u64,
+    servers: Vec<std::net::SocketAddr>,
+) -> bool {
+    apply_pinned(session, observed, mode, network, network, servers)
+}
+
+fn apply_pinned(
+    session: u64,
+    observed: u64,
+    mode: TunnelMode,
+    pin: u64,
     network: u64,
     servers: Vec<std::net::SocketAddr>,
 ) -> bool {
@@ -772,7 +785,15 @@ fn apply_wifi(
         if !wifi {
             state.live_dns.set_wifi(&state.tunnel, None);
         }
-        state.publish_mode(mode, state.force_repair);
+        let pin = if mode == TunnelMode::Direct { pin } else { 0 };
+        let changed = protect::PIN.load(Ordering::Acquire) != pin;
+        if pin != 0 {
+            protect::PIN.store(pin, Ordering::Release);
+        }
+        state.publish_mode(mode, state.force_repair || changed);
+        if pin == 0 {
+            protect::PIN.store(0, Ordering::Release);
+        }
         state.force_repair = false;
         if wifi {
             state
@@ -790,6 +811,7 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     session: jlong,
     observed: jlong,
     raw_mode: JString,
+    pin: jlong,
     network: jlong,
     raw_servers: JString,
 ) -> jboolean {
@@ -812,10 +834,11 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
             servers.push(address);
         }
     }
-    apply_wifi(
+    apply_pinned(
         session as u64,
         observed as u64,
         mode,
+        pin as u64,
         network as u64,
         servers,
     ) as jboolean
@@ -868,6 +891,7 @@ fn stop_engine() {
         meow_common::reset_sessions_reachable(
             route.proxies.values().cloned().chain(provider_members),
         );
+        protect::PIN.store(0, Ordering::Release);
         for handle in state._handles {
             handle.abort();
         }

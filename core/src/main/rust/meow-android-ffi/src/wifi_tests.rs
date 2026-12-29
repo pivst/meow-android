@@ -181,3 +181,90 @@ fn dashboard_put_leave_relay_patch_repair() {
     assert!(apply_wifi(session, next, Rule, 0, vec![]));
     assert!(!stable.is_flushed());
 }
+
+#[test]
+fn pin_every_attempt() {
+    use std::cell::RefCell;
+    use std::io;
+    let _serial = SERIAL.lock();
+    let _running = start(
+        "dns: {nameserver: [127.0.0.1]}\nrules: ['MATCH,REJECT']",
+        DnsUpstreams::Profile,
+        "pin",
+    );
+    let session = id();
+    let events = RefCell::new(Vec::new());
+    let dial = |fd: i32, fail: &str| {
+        protect::protect_and_bind(
+            fd,
+            |socket| {
+                events.borrow_mut().push((socket, 0));
+                if fail == "protect" {
+                    Err(io::Error::other("protect"))
+                } else {
+                    Ok(())
+                }
+            },
+            |network, socket| {
+                events.borrow_mut().push((socket, network));
+                if fail == "bind" {
+                    Err(io::Error::other("bind"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    // Default Direct, then a rule at equal mode with no DNS handle (API 28).
+    assert!(apply_pinned(session, 0, Direct, 0, 0, vec![]));
+    dial(1, "").unwrap();
+    let tunnel = engine::tunnel().unwrap();
+    let before = tunnel.inner().udp_flush_watch();
+    assert!(apply_pinned(session, 0, Direct, 41, 0, vec![]));
+    assert!(dial(2, "protect").is_err());
+    assert!(dial(3, "bind").is_err());
+    assert!(before.is_flushed());
+    dial(4, "").unwrap();
+    // Waiting for servers. A profile rebuild must not reset the binding.
+    assert!(apply_pinned(session, 0, Direct, 41, 41, vec![]));
+    live_dns::switch(DnsUpstreams::Builtin).unwrap();
+    dial(5, "").unwrap();
+    assert!(apply_pinned(
+        session,
+        0,
+        Direct,
+        41,
+        41,
+        vec!["192.0.2.53:53".parse().unwrap()]
+    ));
+    live_dns::switch(DnsUpstreams::Profile).unwrap();
+    dial(6, "").unwrap();
+    let pending = tunnel.inner().udp_flush_watch();
+    let next = leave_wifi(session, Direct, true);
+    assert!(pending.is_flushed());
+    assert!(!apply_pinned(session, 0, Direct, 41, 0, vec![]));
+    dial(7, "").unwrap();
+    assert!(apply_pinned(session, next, Direct, 52, 0, vec![]));
+    dial(8, "").unwrap();
+    assert!(apply_pinned(session, next, Rule, 0, 0, vec![]));
+    dial(9, "").unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (3, 41),
+            (4, 0),
+            (4, 41),
+            (5, 0),
+            (5, 41),
+            (6, 0),
+            (6, 41),
+            (7, 0),
+            (8, 0),
+            (8, 52),
+            (9, 0)
+        ]
+    );
+}

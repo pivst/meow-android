@@ -223,8 +223,8 @@ internal class WifiModesRuntime(
         running: Session?, physical: PhysicalNetworkSnapshot?, access: WifiIdentity.Access, force: Boolean,
     ): Boolean {
         val desired = controller.state(defaultMode(running), access)
-        val network = physical?.network
-        val handle = desired.dnsHandle(Build.VERSION.SDK_INT, network?.networkHandle ?: 0L)
+        val network = physical?.network?.networkHandle ?: 0L
+        val handle = desired.dnsHandle(Build.VERSION.SDK_INT, network)
         val servers = if (handle == 0L) emptyList() else physical?.links
             ?.let { link ->
                 link.dnsServers.mapNotNull { address ->
@@ -243,7 +243,7 @@ internal class WifiModesRuntime(
             }.orEmpty()
         // An empty list keeps profile DNS until LinkProperties supplies a server.
         val success = running == null || MeowCore.nativeSetWifiMode(
-            running.id, running.observed, desired.mode.wire, handle, servers.joinToString(","),
+            running.id, running.observed, desired.mode.wire, desired.pinHandle(network), handle, servers.joinToString(","),
         )
         if (session !== running) return false
         val provider = if (Build.VERSION.SDK_INT >= 29) {

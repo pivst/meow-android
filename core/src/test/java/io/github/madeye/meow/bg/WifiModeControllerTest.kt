@@ -45,6 +45,26 @@ class WifiModeControllerTest {
         assertEquals(Result.Failed, execute(old))
     }
 
+    @Test fun temporaryDirectOnUnnamedWifiThenMobile() {
+        join(null)
+        assertEquals(Result.Applied, select(Direct))
+        assertEquals(41L, state.pinHandle(41))
+        assertEquals(0L, state.dnsHandle(29, 41))
+        controller.network(WifiIdentity(), 2)
+        assertEquals(Rule, state.mode)
+        assertEquals(0L, state.pinHandle(42))
+        select(Direct)
+        assertEquals(0L, state.pinHandle(42))
+        default = Direct
+        join("Away", 3)
+        assertEquals(0L, state.pinHandle(43))
+        join("Home", 4)
+        assertEquals(44L, state.pinHandle(44))
+        assertEquals(0L, state.dnsHandle(28, 44))
+        select(Global)
+        assertEquals(0L, state.pinHandle(44))
+    }
+
     @Test fun unnamedDirectIsTemporaryWithProfileDns() {
         join(null)
         assertEquals(Result.Applied, select(Direct))
