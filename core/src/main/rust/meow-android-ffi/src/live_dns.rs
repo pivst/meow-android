@@ -9,7 +9,7 @@
 //! an app still holds names the same host, and its IP → host table, so a
 //! flow to an address answered before the switch still matches domain rules.
 
-use crate::engine::{self, DnsUpstreams};
+use crate::engine::{self, CaptivePortalPolicy, DnsUpstreams};
 use anyhow::{anyhow, Context, Result};
 use meow_api::routes::DnsServerHandle;
 use meow_common::DnsMode;
@@ -32,6 +32,8 @@ pub(crate) struct LiveDns {
     /// What the engine runs on now.
     upstreams: Mutex<DnsUpstreams>,
     wifi: Mutex<Option<WifiDns>>,
+    /// Captive-portal bypass configuration for this engine session.
+    captive_portal: Arc<CaptivePortalPolicy>,
     /// The API's copy of the running config. Its `dns:` follows each switch:
     /// GET /configs reports it, and later API commits compare against it.
     raw_config: Arc<RwLock<RawConfig>>,
@@ -98,6 +100,7 @@ impl LiveDns {
         profile_dns: Option<serde_yaml::Value>,
         config_path: Option<String>,
         upstreams: DnsUpstreams,
+        captive_portal: Arc<CaptivePortalPolicy>,
         raw_config: Arc<RwLock<RawConfig>>,
         rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
         dns_server: Arc<RwLock<Option<DnsServerHandle>>>,
@@ -107,9 +110,33 @@ impl LiveDns {
             config_path,
             upstreams: Mutex::new(upstreams),
             wifi: Mutex::new(None),
+            captive_portal,
             raw_config,
             rule_providers,
             dns_server,
+        }
+    }
+
+    /// The tunnel slot can change on a live switch. During a Wi-Fi
+    /// override the profile is still used for infrastructure lookups.
+    pub(crate) fn clear_forward_caches(&self, tunnel: &Tunnel) {
+        fn clear(resolver: &Resolver) {
+            // clear_cache also clears reverse entries and the DIRECT child.
+            // Keep routes for addresses already returned to applications.
+            let reverse = resolver.reverse_cache_snapshot();
+            let direct = resolver
+                .direct_resolver()
+                .map(|r| (r, r.reverse_cache_snapshot()));
+            resolver.clear_cache();
+            resolver.restore_reverse_cache(reverse);
+            if let Some((resolver, entries)) = direct {
+                resolver.restore_reverse_cache(entries);
+            }
+        }
+        let wifi = self.wifi.lock();
+        clear(&tunnel.resolver());
+        if let Some(active) = wifi.as_ref() {
+            clear(&active.profile.resolver);
         }
     }
 
@@ -135,12 +162,22 @@ impl LiveDns {
                 *wifi = Some(active);
             }
             (previous, Some((network, servers))) => {
-                let profile = previous.map_or(current, |active| active.profile);
+                let profile = previous.map_or(current, |active| {
+                    active
+                        .profile
+                        .resolver
+                        .restore_reverse_cache(active.resolver.reverse_cache_snapshot());
+                    active.profile
+                });
                 let active = WifiDns::new(network, servers, profile);
                 active.publish(tunnel);
                 *wifi = Some(active);
             }
             (Some(active), None) => {
+                active
+                    .profile
+                    .resolver
+                    .restore_reverse_cache(active.resolver.reverse_cache_snapshot());
                 tunnel.set_resolver(active.profile.resolver, active.profile.enabled)
             }
             (None, None) => {}
@@ -156,6 +193,7 @@ impl LiveDns {
         let mut block = serde_yaml::Value::Mapping(engine::engine_dns_block(
             self.profile_dns.clone(),
             upstreams,
+            &self.captive_portal,
         ));
         block.apply_merge().context("expanding the dns block")?;
         let mut dns: RawDns = serde_yaml::from_value(block).context("parsing the dns block")?;
@@ -230,6 +268,9 @@ impl LiveDns {
                         enabled: dns.enabled,
                     },
                 );
+                replacement
+                    .resolver
+                    .restore_reverse_cache(current.reverse_cache_snapshot());
                 replacement.publish(tunnel);
                 *wifi = Some(replacement);
             } else {
@@ -248,7 +289,7 @@ impl LiveDns {
 /// on them or no engine runs: a start reads the switch itself. On an error
 /// the engine keeps the DNS it had.
 pub(crate) fn switch(upstreams: DnsUpstreams) -> Result<()> {
-    crate::get_runtime().block_on(async {
+    crate::block_on_worker(async move {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let running = crate::ENGINE
             .lock()
@@ -323,6 +364,89 @@ mod tests {
             }
         });
         address
+    }
+
+    #[test]
+    fn system_dns_invalidates_both_generations_and_keeps_routes_across_switches() {
+        let _serial = SERIAL.lock();
+        let rt = crate::get_runtime();
+        let profile_server = rt.block_on(address_server(7));
+        let wifi_server = rt.block_on(address_server(8));
+        let yaml =
+            format!("dns:\n  nameserver: ['udp://{profile_server}']\nrules: ['MATCH,DIRECT']\n");
+        crate::system_dns::update(&["192.0.2.1".into()]);
+        let engine = start(&yaml, DnsUpstreams::Profile, "system-dns");
+        let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        let profile = resolver();
+        let fake = rt.block_on(profile.lookup_ipv4("fake.test")).unwrap();
+        assert!(profile.is_fake_ip(fake));
+        let old = IpAddr::from([203, 0, 113, 1]);
+        let portal = IpAddr::from([203, 0, 113, 2]);
+        let ttl = Duration::from_secs(60);
+        profile.preload_cache("profile.test", &[old], ttl);
+        assert!(crate::set_wifi_mode(
+            session,
+            Some(meow_common::TunnelMode::Direct),
+            41,
+            vec![wifi_server]
+        ));
+        let wifi = resolver();
+        wifi.preload_cache("wiportal.wiwide.com", &[portal], ttl);
+        let direct = wifi.direct_resolver().unwrap();
+        direct.preload_cache("direct.test", &[old], ttl);
+        assert!(!crate::system_dns::update(&["192.0.2.1".into()]));
+        assert_eq!(
+            rt.block_on(direct.resolve_ip("direct.test")).unwrap(),
+            Some(old)
+        );
+        assert!(crate::system_dns::update(&["192.0.2.2".into()]));
+        for (r, name, last) in [
+            (&profile, "profile.test", 7),
+            (&wifi, "wiportal.wiwide.com", 8),
+            (direct, "direct.test", 8),
+        ] {
+            assert_eq!(
+                rt.block_on(r.resolve_ip(name)).unwrap(),
+                Some(IpAddr::from([192, 0, 2, last]))
+            );
+        }
+        assert_eq!(profile.reverse_lookup(old).as_deref(), Some("profile.test"));
+        assert_eq!(direct.reverse_lookup(old).as_deref(), Some("direct.test"));
+        for next in [DnsUpstreams::Builtin, DnsUpstreams::Profile] {
+            switch(next).unwrap();
+            let active = resolver();
+            assert_eq!(active.mode(), DnsMode::Mapping);
+            assert_eq!(active.reverse_lookup(fake).as_deref(), Some("fake.test"));
+            assert_eq!(
+                active.reverse_lookup(portal).as_deref(),
+                Some("wiportal.wiwide.com")
+            );
+            assert_eq!(
+                rt.block_on(active.direct_resolver().unwrap().resolve_ip("wifi.test"))
+                    .unwrap(),
+                Some(IpAddr::from([192, 0, 2, 8]))
+            );
+        }
+        assert!(crate::system_dns::update(&[]));
+        assert!(crate::set_wifi_mode(session, None, 0, vec![]));
+        let restored = resolver();
+        assert_eq!(restored.reverse_lookup(fake).as_deref(), Some("fake.test"));
+        assert_eq!(
+            restored.reverse_lookup(portal).as_deref(),
+            Some("wiportal.wiwide.com")
+        );
+        assert_eq!(
+            rt.block_on(restored.resolve_ip("restored.test")).unwrap(),
+            Some(IpAddr::from([192, 0, 2, 7]))
+        );
+        drop(engine);
+        assert!(engine::active_captive_portal().is_none());
+        let _next = start(&yaml, DnsUpstreams::Profile, "system-dns-next");
+        assert!(!crate::set_wifi_mode(session, None, 41, vec![wifi_server]));
+        assert_eq!(
+            rt.block_on(resolver().resolve_ip("restart.test")).unwrap(),
+            Some(IpAddr::from([192, 0, 2, 7]))
+        );
     }
 
     #[test]

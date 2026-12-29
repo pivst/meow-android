@@ -11,6 +11,7 @@ import io.github.madeye.meow.api.RouteMode
 import io.github.madeye.meow.database.ClashProfile
 import io.github.madeye.meow.preference.ApiSecretStore
 import io.github.madeye.meow.preference.BuiltinDnsStore
+import io.github.madeye.meow.preference.CaptivePortalStore
 import io.github.madeye.meow.preference.Ipv6Store
 import io.github.madeye.meow.preference.RouteModeStore
 import io.github.madeye.meow.traffic.TrafficNetwork
@@ -93,6 +94,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
     @Volatile private var meter: NetworkTrafficMeter? = null
     private var engineSession = 0L
     private var networks: DefaultNetwork? = null
+    internal val underlying = UnderlyingNetwork<Network>()
 
     // JNI startup blocks while loading remote proxy/rule providers. Keep it
     // off the service's main thread so lifecycle callbacks remain responsive.
@@ -122,18 +124,26 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         // the user turned it on; the TUN is built from the value the engine
         // records (see [tunIpv6]).
         val ipv6 = Ipv6Store.default.load()
+        // Settings' captive-portal bypass switch (default on) plus any
+        // user-configured custom rules.
+        val captivePortal = CaptivePortalStore.default.load()
         // A fresh secret per start, so no other app on the device can use the
         // API; a profile that sets `secret:` keeps its own instead.
         // Before the start, so the traffic ledger counts days in the
-        // device's zone from its first flush.
+        // device's zone from its first flush, and `system` DNS upstreams
+        // (including built-in captive-portal exemptions) already know the
+        // physical network's DHCP DNS servers.
         pushTimeZone()
         if (stopping()) return@withContext
+        MeowCore.nativeSetSystemDns(currentSystemDns(context).toTypedArray())
         val result = MeowCore.nativeStartEngine(
             "127.0.0.1:9090",
             ApiSecretStore.mint(),
             routeMode,
             builtinDns,
             ipv6,
+            captivePortal.enabled,
+            captivePortal.customDomains.toTypedArray(),
         )
         if (result != 0) {
             throw RuntimeException("Failed to start engine: ${MeowCore.nativeGetLastError()}")
@@ -147,6 +157,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         val meter = NetworkTrafficMeter(startedAt = System.currentTimeMillis())
         var outbound: Network? = null
         fun networkChanged(network: Network?, capabilities: NetworkCapabilities?) {
+            underlying.update(network)
             // Every network change also re-reads the zone: one that moves
             // the device to another is, more often than not, a trip.
             pushTimeZone()
@@ -169,7 +180,11 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
             outbound = network
         }
         if (wifiModes == null) {
-            networks = DefaultNetwork(context, onNetwork = ::networkChanged).also { it.start() }
+            networks = DefaultNetwork(
+                context,
+                onDnsServers = { MeowCore.nativeSetSystemDns(it.toTypedArray()) },
+                onNetwork = ::networkChanged,
+            ).also { it.start() }
         } else {
             engineSession = MeowCore.nativeEngineSession()
             val configured = RouteMode.configured(profile.yamlContent)
@@ -263,5 +278,22 @@ internal suspend fun stopAndCloseTun(
         } finally {
             clear()
         }
+    }
+}
+
+/** Establishment can follow the first handover. Replay it without registering
+ * another physical network callback on API 24–28. */
+internal class UnderlyingNetwork<T> {
+    private var current: T? = null
+    private var declare: ((T?) -> Unit)? = null
+
+    @Synchronized fun update(network: T?) {
+        current = network
+        declare?.invoke(network)
+    }
+
+    @Synchronized fun observe(listener: ((T?) -> Unit)?) {
+        declare = listener
+        if (current != null) listener?.invoke(current)
     }
 }

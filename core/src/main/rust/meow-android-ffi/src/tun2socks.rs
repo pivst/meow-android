@@ -622,8 +622,26 @@ async fn dispatch_tcp_with_tunnel(
     }
     tracing::debug!("tun2socks: dispatch {} -> {}", src_addr, dst_addr);
 
+    let inner = tunnel.inner().clone();
+    let mut metadata = flow_metadata(&inner, Network::Tcp, src_addr, dst_addr);
+    apply_owner(
+        &mut metadata,
+        owner::lookup(owner::IPPROTO_TCP, src_addr, dst_addr).await,
+    );
+
+    let proxy_conn: Box<dyn ProxyConn> = Box::new(NetstackConn(stream));
+    meow_tunnel::tcp::handle_tcp(&inner, proxy_conn, metadata).await;
+    tracing::debug!("tun2socks: flow done {} -> {}", src_addr, dst_addr);
+}
+
+fn flow_metadata(
+    inner: &TunnelInner,
+    network: Network,
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+) -> Metadata {
     let mut metadata = Metadata {
-        network: Network::Tcp,
+        network,
         conn_type: ConnType::Inner,
         src_ip: Some(src_addr.ip()),
         src_port: src_addr.port(),
@@ -631,15 +649,45 @@ async fn dispatch_tcp_with_tunnel(
         dst_port: dst_addr.port(),
         ..Default::default()
     };
-    apply_owner(
-        &mut metadata,
-        owner::lookup(owner::IPPROTO_TCP, src_addr, dst_addr).await,
-    );
+    if let Some(policy) = engine::active_captive_portal() {
+        apply_captive_portal_bypass(
+            &mut metadata,
+            dst_addr.ip(),
+            &inner.resolver(),
+            *inner.mode.read(),
+            &policy,
+        );
+    }
+    metadata
+}
 
-    let proxy_conn: Box<dyn ProxyConn> = Box::new(NetstackConn(stream));
-    let inner = tunnel.inner().clone();
-    meow_tunnel::tcp::handle_tcp(&inner, proxy_conn, metadata).await;
-    tracing::debug!("tun2socks: flow done {} -> {}", src_addr, dst_addr);
+/// Ensures captive-portal flows resolve back to their hostname when `fake-ip-filter`
+/// returned a real IP (including on newer meow-rs versions that scope snooping to
+/// `ConnType::Tun`) and force `DIRECT` even under `Global` mode so pre-auth
+/// Wi-Fi portals do not deadlock behind an unreachable proxy.
+fn apply_captive_portal_bypass(
+    metadata: &mut Metadata,
+    dst_ip: std::net::IpAddr,
+    resolver: &meow_dns::Resolver,
+    mode: meow_common::TunnelMode,
+    policy: &engine::CaptivePortalPolicy,
+) {
+    if !policy.is_enabled() {
+        return;
+    }
+    let Some(host) = resolver.reverse_lookup(dst_ip) else {
+        return;
+    };
+    if !policy.matches_host(&host) {
+        return;
+    }
+    if !resolver.in_fake_ip_range(dst_ip) && metadata.host.is_empty() {
+        metadata.host = host;
+        metadata.dns_mode = meow_common::DnsMode::Mapping;
+    }
+    if mode == meow_common::TunnelMode::Global {
+        metadata.set_special_route(Some("DIRECT"), None);
+    }
 }
 
 /// Tag a flow with the app that opened it (see [`owner`]): the uid feeds
@@ -855,16 +903,7 @@ async fn dispatch_udp(
     let flush = inner.udp_flush_watch();
     let _setup = udp.setups.acquire().await.ok()?;
     let opened = tokio::time::timeout(DEFAULT_UDP_IDLE, async {
-        let mut metadata = Metadata {
-            network: Network::Udp,
-            conn_type: ConnType::Inner,
-            src_ip: Some(src.ip()),
-            src_port: src.port(),
-            dst_ip: Some(dst.ip()),
-            dst_port: dst.port(),
-            ..Default::default()
-        };
-
+        let mut metadata = flow_metadata(inner, Network::Udp, src, dst);
         if matches!(
             inner.pre_handle_metadata(&mut metadata),
             meow_tunnel::PreHandleVerdict::Drop
@@ -2595,6 +2634,153 @@ mod tests {
         apply_owner(&mut untouched, None);
         assert_eq!(untouched.uid, None);
         assert!(untouched.process.is_empty());
+    }
+
+    #[test]
+    fn portal_routes_follow_session_and_wifi_mode_changes_on_tcp_and_udp() {
+        use meow_common::{DnsMode, TunnelMode};
+        let _serial = SERIAL.lock();
+        let _engine = crate::test_support::start(
+            "mode: rule\nrules: ['MATCH,REJECT']\n",
+            engine::DnsUpstreams::Builtin,
+            "portal-flows",
+        );
+        let tunnel = engine::tunnel().unwrap();
+        let id = crate::ENGINE.lock().as_ref().unwrap().session_id;
+        let src = "172.19.0.1:43210".parse().unwrap();
+        let dst: SocketAddr = "192.0.2.17:80".parse().unwrap();
+        let host = "wiportal.wiwide.com";
+        tunnel
+            .resolver()
+            .preload_cache(host, &[dst.ip()], Duration::from_secs(60));
+        for (mode, handle) in [
+            (TunnelMode::Rule, 0),
+            (TunnelMode::Global, 0),
+            (TunnelMode::Direct, 41),
+            (TunnelMode::Global, 41),
+            (TunnelMode::Rule, 41),
+        ] {
+            assert!(crate::set_wifi_mode(
+                id,
+                Some(mode),
+                handle,
+                vec!["192.0.2.53:53".parse().unwrap()]
+            ));
+            let inner = tunnel.inner();
+            for network in [Network::Tcp, Network::Udp] {
+                let mut md = flow_metadata(inner, network, src, dst);
+                assert_eq!(md.host, host);
+                assert_eq!(md.dns_mode, DnsMode::Mapping);
+                assert_eq!(
+                    md.special_proxy(),
+                    if mode == TunnelMode::Global {
+                        "DIRECT"
+                    } else {
+                        ""
+                    }
+                );
+                assert!(!matches!(
+                    inner.pre_handle_metadata(&mut md),
+                    meow_tunnel::PreHandleVerdict::Drop
+                ));
+                let route = crate::get_runtime()
+                    .block_on(inner.resolve_proxy_lazy(&mut md))
+                    .unwrap();
+                assert_eq!(route.adapter.name(), "DIRECT");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn captive_portal_bypass_maps_real_ips_and_overrides_global_mode() {
+        let policy =
+            crate::engine::CaptivePortalPolicy::new(true, &["+.custom-hotel.cn".to_string()]);
+        let stripped = crate::engine::strip_and_inject_with_policy(
+            "mode: rule\nrules:\n  - MATCH,DIRECT\n",
+            crate::engine::DnsUpstreams::Builtin,
+            false,
+            &policy,
+        )
+        .unwrap();
+        let config = meow_config::load_config_from_str(&stripped).await.unwrap();
+        let resolver = &config.dns.resolver;
+
+        let portal_ip: std::net::IpAddr = "10.88.1.1".parse().unwrap();
+        resolver.preload_cache("wiportal.wiwide.com", &[portal_ip], Duration::from_secs(60));
+        let custom_ip: std::net::IpAddr = "10.88.1.2".parse().unwrap();
+        resolver.preload_cache(
+            "auth.custom-hotel.cn",
+            &[custom_ip],
+            Duration::from_secs(60),
+        );
+        let other_ip: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        resolver.preload_cache("example.com", &[other_ip], Duration::from_secs(60));
+
+        // Rule mode: restores hostname in Mapping mode without setting special_proxy.
+        let mut rule_md = Metadata {
+            dst_ip: Some(portal_ip),
+            dst_port: 80,
+            ..Default::default()
+        };
+        apply_captive_portal_bypass(
+            &mut rule_md,
+            portal_ip,
+            resolver,
+            meow_common::TunnelMode::Rule,
+            &policy,
+        );
+        assert_eq!(rule_md.host, "wiportal.wiwide.com");
+        assert_eq!(rule_md.dns_mode, meow_common::DnsMode::Mapping);
+        assert!(rule_md.special_proxy().is_empty());
+
+        // Global mode: custom rules also force DIRECT so portal auth works under Global mode.
+        let mut global_md = Metadata {
+            dst_ip: Some(custom_ip),
+            dst_port: 80,
+            ..Default::default()
+        };
+        apply_captive_portal_bypass(
+            &mut global_md,
+            custom_ip,
+            resolver,
+            meow_common::TunnelMode::Global,
+            &policy,
+        );
+        assert_eq!(global_md.host, "auth.custom-hotel.cn");
+        assert_eq!(global_md.dns_mode, meow_common::DnsMode::Mapping);
+        assert_eq!(global_md.special_proxy(), "DIRECT");
+
+        // Disabled policy leaves even built-in captive-portal flows untouched.
+        let mut disabled_md = Metadata {
+            dst_ip: Some(portal_ip),
+            dst_port: 80,
+            ..Default::default()
+        };
+        apply_captive_portal_bypass(
+            &mut disabled_md,
+            portal_ip,
+            resolver,
+            meow_common::TunnelMode::Global,
+            &crate::engine::CaptivePortalPolicy::disabled(),
+        );
+        assert!(disabled_md.host.is_empty());
+        assert!(disabled_md.special_proxy().is_empty());
+
+        // Non-portal hosts are left completely untouched.
+        let mut other_md = Metadata {
+            dst_ip: Some(other_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        apply_captive_portal_bypass(
+            &mut other_md,
+            other_ip,
+            resolver,
+            meow_common::TunnelMode::Global,
+            &policy,
+        );
+        assert!(other_md.host.is_empty());
+        assert!(other_md.special_proxy().is_empty());
     }
 }
 

@@ -31,7 +31,7 @@ internal fun usableWifiDnsServer(address: InetAddress): Boolean {
     // Normalize IPv4-mapped IPv6 before comparing against the VPN's advertised DNS.
     val ip = InetAddress.getByAddress(address.address)
     return !ip.isAnyLocalAddress && !ip.isLoopbackAddress && !ip.isMulticastAddress
-        && ip.hostAddress != VpnService.VPN_DNS_SERVER
+        && ip !in TUN_DNS_ROUTERS
 }
 
 /**
@@ -57,13 +57,21 @@ internal class WifiModesRuntime(
     private var physical: PhysicalNetworkSnapshot? = null
     private var latestIdentity = WifiIdentity()
     private var lastState: WifiModeState? = null
-    private val monitor = DefaultNetwork(context, onSnapshot = { next ->
+    // Cache the latest delivery even while detached. Engine startup seeds
+    // from activeNetwork, which can be the VPN or lag behind this callback.
+    private var systemDns: List<String>? = null
+    private val monitor = DefaultNetwork(context, onDnsServers = { servers ->
+        queue.trySend {
+            systemDns = servers
+            if (session != null) MeowCore.nativeSetSystemDns(servers.toTypedArray())
+        }
+    }, onSnapshot = { next ->
         queue.trySend {
             val changed = next.generation != (physical?.generation ?: 0L)
             physical = next
             latestIdentity = next.identity
-            if (changed) session?.onNetwork?.invoke(next.network, next.capabilities)
             reconcile()
+            if (changed) session?.onNetwork?.invoke(next.network, next.capabilities)
         }
     })
     private val receiver = object : BroadcastReceiver() {
@@ -112,8 +120,9 @@ internal class WifiModesRuntime(
         submit(Unit) {
             session = Session(id, profileMode, networkChanged)
             applied = bootMode
-            networkChanged(physical?.network, physical?.capabilities)
+            systemDns?.let { MeowCore.nativeSetSystemDns(it.toTypedArray()) }
             reconcile()
+            networkChanged(physical?.network, physical?.capabilities)
         }
     }
 
