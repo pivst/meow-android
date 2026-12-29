@@ -243,7 +243,8 @@ internal class WifiModesRuntime(
         val success = running == null || MeowCore.nativeSetWifiMode(
             running.id, running.observed, if (publishMode) desired.mode.wire else "", desired.pinHandle(network), handle,
         )
-        if (success) appliedSession = running?.id
+        // A pass under automation always leaves one explicit publish owed to Off.
+        if (success) appliedSession = running?.id.takeIf { !desired.config.enabled }
         if (session !== running) return false
         val provider = if (Build.VERSION.SDK_INT >= 29) {
             physical?.links?.privateDnsServerName
