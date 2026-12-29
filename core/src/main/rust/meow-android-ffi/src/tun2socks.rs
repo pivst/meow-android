@@ -2546,9 +2546,10 @@ mod tests {
         let nameserver = rt.block_on(txt_nameserver());
         let fds = start_on_fake_tun();
         let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
-        assert!(crate::set_wifi_mode(
+        assert!(crate::apply_wifi(
             session,
-            Some(meow_common::TunnelMode::Direct),
+            0,
+            meow_common::TunnelMode::Direct,
             41,
             vec![nameserver],
         ));
@@ -2661,9 +2662,10 @@ mod tests {
             (TunnelMode::Global, 41),
             (TunnelMode::Rule, 41),
         ] {
-            assert!(crate::set_wifi_mode(
+            assert!(crate::apply_wifi(
                 id,
-                Some(mode),
+                0,
+                mode,
                 handle,
                 vec!["192.0.2.53:53".parse().unwrap()]
             ));

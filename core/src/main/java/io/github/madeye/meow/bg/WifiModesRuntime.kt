@@ -9,6 +9,8 @@ import android.location.LocationManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import androidx.core.content.ContextCompat
 import io.github.madeye.meow.Core
 import io.github.madeye.meow.api.RouteMode
@@ -34,10 +36,12 @@ internal fun usableWifiDnsServer(address: InetAddress): Boolean {
         && ip !in TUN_DNS_ROUTERS
 }
 
-/**
- * The bound service owns the physical observer and persistent writes. Network deliveries,
- * settings, Home choices, and engine attachment all go through the same FIFO lane.
- */
+internal fun WifiModeCommand.revokesRule() =
+    this is WifiModeCommand.Configure && enabled == false ||
+        this is WifiModeCommand.SetRule && mode == null && target.rule?.ssid == ssid
+
+/** The observer owns physical state and revocation. Only the FIFO writes preferences
+ * or waits for a dashboard writer. A queued operation never adopts a newer stamp. */
 internal class WifiModesRuntime(
     private val context: Context,
     private val publish: (WifiModeState) -> Unit,
@@ -45,7 +49,7 @@ internal class WifiModesRuntime(
     private val queue = Channel<() -> Unit>(Channel.UNLIMITED)
     private val refreshPending = AtomicBoolean()
     // The service is the sole writer. Only advance cached state after a successful write.
-    private var savedDefault = RouteModeStore.default.load()
+    @Volatile private var savedDefault = RouteModeStore.default.load()
     private val controller = WifiModeController(
         WifiModeStore.default.load(), WifiModeStore.default::save, Build.VERSION.SDK_INT,
         initialRevision = android.os.SystemClock.elapsedRealtimeNanos(),
@@ -55,28 +59,13 @@ internal class WifiModesRuntime(
     }
     private var access = WifiIdentity.access(context)
     private var readingName = controller.enabled && access == WifiIdentity.Access.Ready
-    private var session: Session? = null
-    private var applied: RouteMode? = null
+    @Volatile private var session: Session? = null
     private var physical: PhysicalNetworkSnapshot? = null
-    private var latestIdentity = WifiIdentity()
     private var lastState: WifiModeState? = null
-    // Cache the latest delivery even while detached. Engine startup seeds
-    // from activeNetwork, which can be the VPN or lag behind this callback.
-    private var systemDns: List<String>? = null
-    private val monitor = DefaultNetwork(context, onDnsServers = { servers ->
-        queue.trySend {
-            systemDns = servers
-            if (session != null) MeowCore.nativeSetSystemDns(servers.toTypedArray())
-        }
-    }, onSnapshot = { next ->
-        queue.trySend {
-            val changed = next.generation != (physical?.generation ?: 0L)
-            physical = next
-            latestIdentity = next.identity
-            reconcile()
-            if (changed) session?.onNetwork?.invoke(next.network, next.capabilities)
-        }
-    })
+    private val thread = HandlerThread("PhysicalNetwork").apply { start() }
+    private val observer = Handler(thread.looper)
+    private val monitor = DefaultNetwork(context, observer, onSnapshot = { observe(it) })
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = refresh()
     }
@@ -110,90 +99,130 @@ internal class WifiModesRuntime(
 
     private data class Session(
         val id: Long,
+        val observed: Long,
         val profileMode: RouteMode,
         val onNetwork: (Network?, NetworkCapabilities?) -> Unit,
     )
 
+    private fun leave(moved: Boolean) {
+        val old = session ?: return
+        val stamp = MeowCore.nativeLeaveWifi(old.id, (savedDefault ?: old.profileMode).wire, moved)
+        session = old.copy(observed = stamp)
+    }
+
+    private fun deliverDns() {
+        session?.let {
+            MeowCore.nativeSetSystemDns(it.id, it.observed, extractSystemDns(physical?.links).toTypedArray())
+        }
+    }
+
     suspend fun attach(
         id: Long,
         profileMode: RouteMode,
-        bootMode: RouteMode,
         networkChanged: (Network?, NetworkCapabilities?) -> Unit,
-    ) {
-        submit(Unit) {
-            session = Session(id, profileMode, networkChanged)
-            applied = bootMode
-            systemDns?.let { MeowCore.nativeSetSystemDns(it.toTypedArray()) }
-            reconcile()
-            networkChanged(physical?.network, physical?.capabilities)
-        }
+    ) = submit(Unit) { done ->
+        session = Session(id, 0, profileMode, networkChanged)
+        deliverDns()
+        networkChanged(physical?.network, physical?.capabilities)
+        observe(done = { done.complete(Unit) })
     }
 
-    suspend fun detach(id: Long) {
-        submit(Unit) {
-            // A cancelled start can stop before attach. Never detach a newer session.
-            if (session != null && session?.id != id) return@submit
-            if (session != null) MeowCore.nativeSetWifiMode(id, "", 0L, "")
+    suspend fun detach(id: Long) = submit(Unit) { done ->
+        if (session?.id == id || session == null) {
+            leave(false)
             session = null
-            applied = null
-            controller.stop()
-            reconcile()
+            queue.trySend { controller.stop() }
+            observe()
         }
+        // The pump join and fd close can proceed even if a repair is stalled.
+        done.complete(Unit)
     }
 
     fun refresh() {
-        if (refreshPending.compareAndSet(false, true)) queue.trySend {
+        if (refreshPending.compareAndSet(false, true)) observer.post {
             refreshPending.set(false)
-            reconcile()
+            observe()
         }
     }
 
     fun sendSnapshot() {
-        queue.trySend { publish(reconcile()) }
+        observer.post { observe(force = true) }
     }
 
-    suspend fun command(command: WifiModeCommand): WifiModeCommand.Result =
-        submit(WifiModeCommand.Result.Failed) {
-            // Recheck access before a network-specific write. Apply the result only once.
-            syncIdentity()
-            val result = try {
-                controller.execute(command, defaultMode())
+    suspend fun command(command: WifiModeCommand): WifiModeCommand.Result {
+        val expected = session
+        return submit(WifiModeCommand.Result.Failed) { done ->
+            if (session !== expected) done.complete(WifiModeCommand.Result.Failed)
+            else observe(command = command, done = { done.complete(it) })
+        }
+    }
+
+    private fun observe(
+        next: PhysicalNetworkSnapshot? = physical,
+        command: WifiModeCommand = WifiModeCommand.Refresh,
+        force: Boolean = false,
+        done: (WifiModeCommand.Result) -> Unit = {},
+    ) {
+        val previous = physical
+        val now = WifiIdentity.access(context)
+        val lostAccess = access == WifiIdentity.Access.Ready && now != access
+        // Never recover a cached SSID on a later grant. Wait for a fresh callback.
+        val current = if (next?.identity?.name != null && now != WifiIdentity.Access.Ready)
+            next.copy(identity = next.identity.copy(name = null)) else next
+        val moved = previous?.network != null && previous.network != next?.network
+        val revoked = moved || lostAccess ||
+            previous?.network != null && previous.identity != current?.identity ||
+            command.revokesRule() && command.target == lastState?.target
+        if (revoked) leave(moved)
+        physical = current
+        access = now
+        if (revoked || previous !== next) deliverDns()
+        val ticket = session
+        if (previous?.network != next?.network) ticket?.onNetwork?.invoke(next?.network, next?.capabilities)
+        val queued = queue.trySend {
+            // Replay even superseded transitions to expire picks on A -> pending -> A.
+            if (lostAccess && controller.enabled) controller.stop()
+            val allowed = controller.enabled && now == WifiIdentity.Access.Ready
+            val identity = current?.identity ?: WifiIdentity()
+            controller.network(if (allowed) identity else identity.copy(name = null),
+                next?.takeIf { it.network != null }?.generation)
+            val result = if (session !== ticket || lostAccess) WifiModeCommand.Result.Failed else try {
+                controller.execute(command, defaultMode(ticket))
             } catch (_: IOException) {
                 WifiModeCommand.Result.Failed
             }
-            val state = reconcile()
-            if (!state.modeApplied && result == WifiModeCommand.Result.Applied) WifiModeCommand.Result.Failed
-            else result
+            val read = controller.enabled
+            observer.post {
+                if (session !== ticket) return@post
+                val names = read && access == WifiIdentity.Access.Ready
+                if (readingName != names) {
+                    readingName = names
+                    monitor.refreshIdentity(names)
+                }
+            }
+            val success = session === ticket && reconcile(ticket, next, now, force)
+            done(if (result == WifiModeCommand.Result.Applied && !success) WifiModeCommand.Result.Failed else result)
         }
+        if (queued.isFailure) done(WifiModeCommand.Result.Failed)
+    }
 
     fun close() {
         context.unregisterReceiver(receiver)
         appOps.stopWatchingMode(listener)
-        monitor.stop()
-        queue.close()
-    }
-
-    private fun defaultMode(): RouteMode =
-        savedDefault ?: session?.profileMode ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
-
-    private fun syncIdentity() {
-        access = WifiIdentity.access(context)
-        val allowed = controller.enabled && access == WifiIdentity.Access.Ready
-        if (allowed != readingName) {
-            readingName = allowed
-            latestIdentity = latestIdentity.copy(name = null)
-            monitor.refreshIdentity(allowed)
+        observer.post {
+            monitor.stop()
+            queue.close()
+            thread.quitSafely()
         }
-        controller.network(
-            if (allowed) latestIdentity else latestIdentity.copy(name = null),
-            physical?.takeIf { it.network != null }?.generation,
-        )
     }
 
-    private fun reconcile(): WifiModeState {
-        syncIdentity()
-        val desired = controller.state(defaultMode(), access)
-        val running = session
+    private fun defaultMode(running: Session?): RouteMode =
+        savedDefault ?: running?.profileMode ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
+
+    private fun reconcile(
+        running: Session?, physical: PhysicalNetworkSnapshot?, access: WifiIdentity.Access, force: Boolean,
+    ): Boolean {
+        val desired = controller.state(defaultMode(running), access)
         val network = physical?.network
         val handle = desired.dnsHandle(Build.VERSION.SDK_INT, network?.networkHandle ?: 0L)
         val servers = if (handle == 0L) emptyList() else physical?.links
@@ -213,30 +242,32 @@ internal class WifiModesRuntime(
                 }
             }.orEmpty()
         // An empty list keeps profile DNS until LinkProperties supplies a server.
-        val mode = if (desired.mode == applied) "" else desired.mode.wire
-        val success = running == null ||
-            MeowCore.nativeSetWifiMode(running.id, mode, handle, servers.joinToString(","))
-        if (success && running != null) applied = desired.mode
+        val success = running == null || MeowCore.nativeSetWifiMode(
+            running.id, running.observed, desired.mode.wire, handle, servers.joinToString(","),
+        )
+        if (session !== running) return false
         val provider = if (Build.VERSION.SDK_INT >= 29) {
             physical?.links?.privateDnsServerName
         } else null
         val state = desired.copy(
             privateDnsProvider = provider,
-            mode = if (success) desired.mode else applied ?: desired.defaultMode,
+            mode = if (success) desired.mode else MeowCore.nativeEngineMode()?.let(RouteMode::fromWire) ?: desired.defaultMode,
             followsProfile = savedDefault == null,
             engineRunning = running != null,
             modeApplied = success,
         )
-        if (lastState != state) {
-            lastState = state
-            publish(state)
+        observer.post {
+            if (session === running && (force || lastState != state)) {
+                lastState = state
+                publish(state)
+            }
         }
-        return state
+        return success
     }
 
-    private suspend fun <T> submit(fallback: T, work: () -> T): T {
+    private suspend fun <T> submit(fallback: T, work: (CompletableDeferred<T>) -> Unit): T {
         val result = CompletableDeferred<T>()
-        if (queue.trySend { result.complete(runCatching(work).getOrDefault(fallback)) }.isFailure) return fallback
+        if (!observer.post { work(result) }) return fallback
         return result.await()
     }
 }

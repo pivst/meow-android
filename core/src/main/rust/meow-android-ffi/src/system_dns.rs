@@ -25,10 +25,23 @@ static LAST_SERVERS: Mutex<Option<Vec<SocketAddr>>> = Mutex::new(None);
 pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetSystemDns(
     mut env: JNIEnv,
     _class: JClass,
+    session: jni::sys::jlong,
+    observed: jni::sys::jlong,
     servers: JObjectArray,
 ) {
     let raw = read_string_array(&mut env, &servers);
-    update(&raw);
+    deliver(session as u64, observed as u64, &raw);
+}
+
+pub(super) fn deliver(session: u64, observed: u64, raw: &[String]) -> bool {
+    let engine = crate::ENGINE.lock();
+    if !engine
+        .as_ref()
+        .map_or(session == 0, |s| s.current(session, observed))
+    {
+        return false;
+    }
+    install(engine.as_ref(), raw)
 }
 
 pub(crate) fn read_string_array(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {
@@ -55,7 +68,12 @@ pub(crate) fn read_string_array(env: &mut JNIEnv, array: &JObjectArray) -> Vec<S
 /// Parses, filters, deduplicates, and installs physical-network DNS servers.
 /// Always passes `Some(addrs)` (even when empty) so Android never falls back
 /// to scanning a non-existent `/etc/resolv.conf`.
+#[cfg(test)]
 pub(crate) fn update(raw_servers: &[String]) -> bool {
+    install(crate::ENGINE.lock().as_ref(), raw_servers)
+}
+
+pub(crate) fn install(state: Option<&crate::EngineState>, raw_servers: &[String]) -> bool {
     let parsed = parse_servers(raw_servers);
     let mut last = LAST_SERVERS.lock();
     if last.as_deref() == Some(parsed.as_slice()) {
@@ -70,14 +88,10 @@ pub(crate) fn update(raw_servers: &[String]) -> bool {
     // portal), drop cached forward answers so captive-portal and split-horizon
     // hosts re-resolve against the new gateway immediately. Fake-IP pool
     // assignments are untouched.
-    clear_running_resolver_cache();
-    true
-}
-
-fn clear_running_resolver_cache() {
-    if let Some(state) = crate::ENGINE.lock().as_ref() {
+    if let Some(state) = state {
         state.live_dns.clear_forward_caches(&state.tunnel);
     }
+    true
 }
 
 pub(crate) fn parse_servers(raw_servers: &[String]) -> Vec<SocketAddr> {

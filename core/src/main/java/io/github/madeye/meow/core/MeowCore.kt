@@ -39,7 +39,8 @@ object MeowCore {
 
     external fun nativeEngineSession(): Long
     external fun nativeEngineMode(): String?
-    external fun nativeSetWifiMode(session: Long, mode: String, network: Long, servers: String): Boolean
+    external fun nativeLeaveWifi(session: Long, baseMode: String, networkChanged: Boolean): Long
+    external fun nativeSetWifiMode(session: Long, observed: Long, mode: String, network: Long, servers: String): Boolean
 
     /** The running engine's API secret; empty when it is stopped or has none. */
     external fun nativeApiSecret(): String?
@@ -162,5 +163,5 @@ object MeowCore {
      * changes across networks. Pass an empty array when no physical network
      * is up.
      */
-    external fun nativeSetSystemDns(servers: Array<String>)
+    external fun nativeSetSystemDns(session: Long, observed: Long, servers: Array<String>)
 }

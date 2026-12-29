@@ -47,13 +47,49 @@ fn reset(network: String) -> Option<tokio::task::JoinHandle<()>> {
             .flat_map(|entry| entry.value().proxies())
             .collect();
         let flush = tunnel.flush_for_outbound_interface_change(TrackedTcp::Cancel, members);
-        logbook::event(NETWORK_CHANGE, Level::Info, message(&network, flush))
-            .field("tcp", flush.tcp)
-            .field("udp", flush.udp)
-            .field("dns", flush.dns)
-            .field("adapters", flush.adapters)
-            .record();
+        record(&network, flush);
     }))
+}
+
+fn record(network: &str, flush: OutboundFlush) {
+    logbook::event(NETWORK_CHANGE, Level::Info, message(network, flush))
+        .field("tcp", flush.tcp)
+        .field("udp", flush.udp)
+        .field("dns", flush.dns)
+        .field("adapters", flush.adapters)
+        .record();
+}
+
+// Called synchronously before admitting the next network. AlreadyCancelled
+// would still flush UDP a second time, so only reset pools after mode retirement.
+pub(super) fn handover(state: &crate::EngineState, retired: Option<(usize, usize)>) {
+    let members: Vec<_> = state
+        .proxy_providers
+        .iter()
+        .flat_map(|p| p.value().proxies())
+        .collect();
+    let tunnel = &state.tunnel;
+    let flush = if let Some((tcp, udp)) = retired {
+        let adapters = meow_common::reset_sessions_reachable(
+            tunnel
+                .route_snapshot()
+                .proxies
+                .values()
+                .cloned()
+                .chain(members),
+        );
+        let dns = tunnel.resolver().reset_connections();
+        meow_dns::reset_pooled_connections();
+        OutboundFlush {
+            tcp,
+            udp,
+            dns,
+            adapters,
+        }
+    } else {
+        tunnel.flush_for_outbound_interface_change(TrackedTcp::Cancel, members)
+    };
+    record("a new network", flush);
 }
 
 fn message(network: &str, flush: OutboundFlush) -> String {

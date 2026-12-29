@@ -149,6 +149,10 @@ impl LiveDns {
         }
     }
 
+    pub(crate) fn wifi_active(&self) -> bool {
+        self.wifi.lock().is_some()
+    }
+
     /// Publish TUN and DIRECT DNS together, leaving the profile host resolver
     /// installed for proxy endpoints and retaining its resolver for restoration.
     pub(crate) fn set_wifi(&self, tunnel: &Tunnel, target: Option<(u64, Vec<SocketAddr>)>) {
@@ -230,6 +234,9 @@ impl LiveDns {
                 || tunnel.resolver(),
                 |active| Arc::clone(&active.profile.resolver),
             );
+        // Let tests suspend after capturing the profile but before building.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         meow_api::routes::reconcile_dns_config(
             &self.raw_config,
             candidate,
@@ -351,9 +358,10 @@ mod tests {
         assert!(profile.is_fake_ip(fake));
         if wifi {
             let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
-            assert!(crate::set_wifi_mode(
+            assert!(crate::apply_wifi(
                 session,
-                Some(meow_common::TunnelMode::Direct),
+                0,
+                meow_common::TunnelMode::Direct,
                 41,
                 vec!["127.0.0.1:53".parse().unwrap()]
             ));
@@ -441,6 +449,59 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_finishes_after_fast_leave() {
+        let _serial = SERIAL.lock();
+        for broken in [true, false] {
+            let config = if broken {
+                "dns: {nameserver-policy: {'rule-set:missing': udp://127.0.0.1:1}}"
+            } else {
+                "dns: {nameserver: [127.0.0.1]}"
+            };
+            let _engine = start(
+                &format!("{config}\nrules: ['MATCH,REJECT']"),
+                DnsUpstreams::Builtin,
+                "rebuild",
+            );
+            let (id, live, tunnel) = {
+                let engine = crate::ENGINE.lock();
+                let s = engine.as_ref().unwrap();
+                (s.session_id, s.live_dns.clone(), s.tunnel.clone())
+            };
+            let profile = resolver();
+            assert!(crate::apply_wifi(
+                id,
+                0,
+                meow_common::TunnelMode::Direct,
+                41,
+                vec!["192.0.2.53:53".parse().unwrap()]
+            ));
+            let lane = meow_api::routes::CONFIG_MUTATION.try_lock().unwrap();
+            let target = DnsUpstreams::Profile;
+            let candidate = live.candidate(target).unwrap().unwrap();
+            let result = crate::get_runtime().block_on(async {
+                let rebuilding = live.rebuild(&tunnel, &candidate);
+                tokio::pin!(rebuilding);
+                assert!(futures::poll!(&mut rebuilding).is_pending());
+                crate::leave_wifi(id, meow_common::TunnelMode::Rule, false);
+                assert!(Arc::ptr_eq(&profile, &resolver()));
+                rebuilding.await
+            });
+            if broken {
+                assert!(result.is_err());
+            } else {
+                let dns = result.unwrap().unwrap();
+                let _guard = crate::ENGINE.lock();
+                let _runtime = crate::get_runtime().enter();
+                live.publish(&tunnel, Some(&dns), candidate, target);
+                assert!(Arc::ptr_eq(&dns.resolver, &tunnel.resolver()));
+            }
+            assert!(!live.wifi_active());
+            assert_eq!(tunnel.mode(), meow_common::TunnelMode::Rule);
+            drop(lane);
+        }
+    }
+
+    #[test]
     fn system_dns_invalidates_both_generations_and_keeps_routes_across_switches() {
         let _serial = SERIAL.lock();
         let rt = crate::get_runtime();
@@ -458,9 +519,10 @@ mod tests {
         let portal = IpAddr::from([203, 0, 113, 2]);
         let ttl = Duration::from_secs(60);
         profile.preload_cache("profile.test", &[old], ttl);
-        assert!(crate::set_wifi_mode(
+        assert!(crate::apply_wifi(
             session,
-            Some(meow_common::TunnelMode::Direct),
+            0,
+            meow_common::TunnelMode::Direct,
             41,
             vec![wifi_server]
         ));
@@ -502,7 +564,13 @@ mod tests {
             );
         }
         assert!(crate::system_dns::update(&[]));
-        assert!(crate::set_wifi_mode(session, None, 0, vec![]));
+        assert!(crate::apply_wifi(
+            session,
+            0,
+            meow_common::TunnelMode::Direct,
+            0,
+            vec![]
+        ));
         let restored = resolver();
         assert_eq!(restored.reverse_lookup(fake).as_deref(), Some("fake.test"));
         assert_eq!(
@@ -516,7 +584,13 @@ mod tests {
         drop(engine);
         assert!(engine::active_captive_portal().is_none());
         let _next = start(&yaml, DnsUpstreams::Profile, "system-dns-next");
-        assert!(!crate::set_wifi_mode(session, None, 41, vec![wifi_server]));
+        assert!(!crate::apply_wifi(
+            session,
+            0,
+            meow_common::TunnelMode::Direct,
+            41,
+            vec![wifi_server]
+        ));
         assert_eq!(
             rt.block_on(resolver().resolve_ip("restart.test")).unwrap(),
             Some(IpAddr::from([192, 0, 2, 7]))
@@ -548,24 +622,38 @@ mod tests {
             tunnel.resolver_slot(),
             Arc::new(tokio::sync::Semaphore::new(1)),
         ));
-        assert!(crate::set_wifi_mode(
+        assert!(crate::apply_wifi(
             session,
-            Some(meow_common::TunnelMode::Direct),
+            0,
+            meow_common::TunnelMode::Direct,
             41,
             vec![wifi_server]
         ));
-        assert!(!crate::set_wifi_mode(
+        assert!(!crate::apply_wifi(
             session + 1,
-            None,
+            0,
+            meow_common::TunnelMode::Direct,
             42,
             vec![next_server]
         ));
         let wifi = tunnel.resolver();
-        assert!(crate::set_wifi_mode(session, None, 41, vec![wifi_server]));
+        assert!(crate::apply_wifi(
+            session,
+            0,
+            meow_common::TunnelMode::Direct,
+            41,
+            vec![wifi_server]
+        ));
         assert!(Arc::ptr_eq(&wifi, &tunnel.resolver()));
 
         for (network, server, last) in [(41, wifi_server, 8), (42, next_server, 9)] {
-            assert!(crate::set_wifi_mode(session, None, network, vec![server]));
+            assert!(crate::apply_wifi(
+                session,
+                0,
+                meow_common::TunnelMode::Direct,
+                network,
+                vec![server]
+            ));
             rt.block_on(async {
                 let active = tunnel.resolver();
                 let direct = active.direct_resolver().unwrap();
@@ -590,7 +678,13 @@ mod tests {
             });
         }
 
-        assert!(crate::set_wifi_mode(session, None, 0, vec![]));
+        assert!(crate::apply_wifi(
+            session,
+            0,
+            meow_common::TunnelMode::Direct,
+            0,
+            vec![]
+        ));
         assert!(Arc::ptr_eq(&profile, &tunnel.resolver()));
         assert_eq!(
             rt.block_on(profile.resolve_ip("cached.test")).unwrap(),
@@ -624,7 +718,7 @@ mod tests {
             };
             crate::get_runtime().block_on(meow_tunnel::udp::handle_udp(inner, b"test", src, meta));
         };
-        let switch = |session, mode| crate::set_wifi_mode(session, Some(mode), 0, vec![]);
+        let switch = |session, mode| crate::apply_wifi(session, 0, mode, 0, vec![]);
         send();
         let old = inner.nat_table.get(&(src, dst)).unwrap().value().clone();
         assert_eq!(old.proxy_name.as_ref(), "REJECT");

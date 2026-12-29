@@ -32,6 +32,19 @@ class WifiModeControllerTest {
     private fun select(mode: RouteMode) = execute(state.select(mode))
     private fun join(name: String?, generation: Long = 1) = controller.network(WifiIdentity(true, name), generation)
 
+    @Test fun revocationOnlyTargetsActiveAuthority() {
+        join("Home")
+        assertTrue(Configure(state.target, enabled = false).revokesRule())
+        assertTrue(SetRule(state.target, "Home", null).revokesRule())
+        assertFalse(SetRule(state.target, "Away", null).revokesRule())
+        assertFalse(SetRule(state.target, "Home", Direct, "profile").revokesRule())
+        assertFalse(WifiModeCommand.Refresh.revokesRule())
+        val old = state.select(Direct)
+        controller.network(WifiIdentity(), null)
+        join("Home")
+        assertEquals(Result.Failed, execute(old))
+    }
+
     @Test fun unnamedDirectIsTemporaryWithProfileDns() {
         join(null)
         assertEquals(Result.Applied, select(Direct))

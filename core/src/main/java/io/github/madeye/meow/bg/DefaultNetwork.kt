@@ -16,7 +16,7 @@ import timber.log.Timber
 
 /** A single delivery always describes one physical network. Consumers that only
  * count handovers can ignore identity and link updates within the same generation. */
-internal class PhysicalNetworkSnapshot(
+internal data class PhysicalNetworkSnapshot(
     val network: Network?,
     val generation: Long,
     val capabilities: NetworkCapabilities?,
@@ -68,6 +68,7 @@ internal class PhysicalGeneration<T>(private val onDnsServers: (List<String>) ->
  */
 internal class DefaultNetwork(
     private val context: Context,
+    private val handler: Handler = Handler(Looper.getMainLooper()),
     private val onSnapshot: ((PhysicalNetworkSnapshot) -> Unit)? = null,
     onDnsServers: (List<String>) -> Unit = {},
     private val onNetwork: (Network?, NetworkCapabilities?) -> Unit = { _, _ -> },
@@ -181,7 +182,6 @@ internal class DefaultNetwork(
         if (callback != null) return
         includeLocation = readWifiName
         val epoch = generations.start()
-        val handler = Handler(Looper.getMainLooper())
         try {
             if (Build.VERSION.SDK_INT >= 31) registerBestMatching(epoch, handler)
             else {

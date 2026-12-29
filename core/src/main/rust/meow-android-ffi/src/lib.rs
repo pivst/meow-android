@@ -107,6 +107,7 @@ where
 
 pub(crate) struct EngineState {
     session_id: u64,
+    observation: u64,
     raw_config: Arc<RwLock<meow_config::raw::RawConfig>>,
     pub(crate) tunnel: Tunnel,
     /// The API server's secret (see `engine::api_secret`); empty for none.
@@ -261,6 +262,9 @@ fn start_engine_with_captive_portal(
     ipv6: bool,
     captive_portal: engine::CaptivePortalPolicy,
 ) -> i32 {
+    // A writer from a stopped session may still be waiting to recheck ENGINE.
+    // Always acquire these locks in the same order on a quick restart.
+    let _lane = get_runtime().block_on(meow_api::routes::CONFIG_MUTATION.lock());
     logging::bridge_log("start_engine: acquiring ENGINE lock");
     let mut engine = ENGINE.lock();
     if engine.is_some() {
@@ -448,10 +452,7 @@ async fn start_engine_async(
         config.dialer_registry,
         config.https,
     );
-    {
-        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
-    }
+    meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
     // The UDP NAT sweeper: evicts sessions idle in both directions (the
     // tun2socks reply readers touch the same clock on every reply).
     tunnel.spawn_background_tasks();
@@ -541,6 +542,7 @@ async fn start_engine_async(
     // Last: a start that fails from here on is recorded as a failed stop.
     meow_common::logbook::engine_started(&config_source);
     Ok(EngineState {
+        observation: 0,
         session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         raw_config,
         tunnel,
@@ -696,34 +698,79 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeEngineMode
         .map_or(std::ptr::null_mut(), |mode| mode.into_raw())
 }
 
-fn set_wifi_mode(
+#[cfg(test)]
+mod wifi_tests;
+
+impl EngineState {
+    fn current(&self, session: u64, observed: u64) -> bool {
+        self.session_id == session && self.observation == observed
+    }
+
+    fn publish_mode(&self, mode: TunnelMode, force: bool) -> Option<(usize, usize)> {
+        let mut raw = self.raw_config.write();
+        raw.mode = Some(mode.to_string());
+        (force || self.tunnel.mode() != mode).then(|| self.tunnel.set_mode_and_retire_flows(mode))
+    }
+}
+
+// The observer never waits for the mutation lane. Return the new stamp for
+// its queued repair. Zero is reserved for a detached or replaced session.
+fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
+    let _runtime = get_runtime().enter();
+    let mut engine = ENGINE.lock();
+    let Some(state) = engine.as_mut().filter(|s| s.session_id == session) else {
+        return 0;
+    };
+    state.observation += 1;
+    system_dns::install(Some(state), &[]);
+    let overlay = state.live_dns.wifi_active();
+    state.live_dns.set_wifi(&state.tunnel, None);
+    let retired = state.publish_mode(base, overlay);
+    if moved {
+        outbound::handover(state, retired);
+    }
+    state.observation
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeLeaveWifi(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    base: JString,
+    moved: jboolean,
+) -> jlong {
+    let Ok(raw) = env.get_string(&base) else {
+        return 0;
+    };
+    let Ok(mode) = String::from(raw).parse() else {
+        return 0;
+    };
+    leave_wifi(session as u64, mode, moved != JNI_FALSE) as jlong
+}
+
+fn apply_wifi(
     session: u64,
-    mode: Option<TunnelMode>,
+    observed: u64,
+    mode: TunnelMode,
     network: u64,
     servers: Vec<std::net::SocketAddr>,
 ) -> bool {
     block_on_worker(async move {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let engine = ENGINE.lock();
-        let Some(state) = engine.as_ref().filter(|state| state.session_id == session) else {
+        let Some(state) = engine.as_ref().filter(|s| s.current(session, observed)) else {
             return false;
         };
-        let mode = mode.unwrap_or_else(|| state.tunnel.mode());
-        let wifi = (mode == TunnelMode::Direct && network != 0 && !servers.is_empty())
-            .then_some((network, servers));
-        // Restore profile DNS before leaving Direct. Publish Wi-Fi DNS only
-        // after entering Direct, so it can never serve a newly selected Rule mode.
-        if wifi.is_none() {
+        let wifi = mode == TunnelMode::Direct && network != 0 && !servers.is_empty();
+        if !wifi {
             state.live_dns.set_wifi(&state.tunnel, None);
         }
-        if state.tunnel.mode() != mode {
-            state.tunnel.set_mode(mode);
-            state.raw_config.write().mode = Some(mode.to_string());
-            state.tunnel.statistics().close_all_connections();
-            state.tunnel.close_all_udp_sessions();
-        }
-        if let Some(wifi) = wifi {
-            state.live_dns.set_wifi(&state.tunnel, Some(wifi));
+        state.publish_mode(mode, false);
+        if wifi {
+            state
+                .live_dns
+                .set_wifi(&state.tunnel, Some((network, servers)));
         }
         true
     })
@@ -734,6 +781,7 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     mut env: JNIEnv,
     _class: JClass,
     session: jlong,
+    observed: jlong,
     raw_mode: JString,
     network: jlong,
     raw_servers: JString,
@@ -741,14 +789,8 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     let Ok(raw_mode) = env.get_string(&raw_mode) else {
         return JNI_FALSE;
     };
-    let raw_mode: String = raw_mode.into();
-    let mode = if raw_mode.is_empty() {
-        None // Session detachment clears DNS without changing the saved mode.
-    } else {
-        let Ok(mode) = raw_mode.parse::<TunnelMode>() else {
-            return JNI_FALSE;
-        };
-        Some(mode)
+    let Ok(mode) = String::from(raw_mode).parse() else {
+        return JNI_FALSE;
     };
     let Ok(raw_servers) = env.get_string(&raw_servers) else {
         return JNI_FALSE;
@@ -763,7 +805,13 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
             servers.push(address);
         }
     }
-    set_wifi_mode(session as u64, mode, network as u64, servers) as jboolean
+    apply_wifi(
+        session as u64,
+        observed as u64,
+        mode,
+        network as u64,
+        servers,
+    ) as jboolean
 }
 
 /// Empty means "keep the config's `mode:`". An unknown value is logged and

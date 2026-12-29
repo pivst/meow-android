@@ -135,7 +135,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         // physical network's DHCP DNS servers.
         pushTimeZone()
         if (stopping()) return@withContext
-        MeowCore.nativeSetSystemDns(currentSystemDns(context).toTypedArray())
+        MeowCore.nativeSetSystemDns(0, 0, currentSystemDns(context).toTypedArray())
         val result = MeowCore.nativeStartEngine(
             "127.0.0.1:9090",
             ApiSecretStore.mint(),
@@ -174,23 +174,23 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
             // pooled and QUIC sessions, DNS upstreams) is cut off with it or
             // left on a network no longer in use: it is torn down for the
             // apps and the engine to redial, as FlClash does.
-            if (outbound != null && network != outbound) {
+            if (wifiModes == null && outbound != null && network != outbound) {
                 MeowCore.nativeResetOutbound(network.describe(capabilities))
             }
             outbound = network
         }
+        engineSession = MeowCore.nativeEngineSession()
         if (wifiModes == null) {
             networks = DefaultNetwork(
                 context,
-                onDnsServers = { MeowCore.nativeSetSystemDns(it.toTypedArray()) },
+                onDnsServers = { MeowCore.nativeSetSystemDns(engineSession, 0, it.toTypedArray()) },
                 onNetwork = ::networkChanged,
             ).also { it.start() }
         } else {
-            engineSession = MeowCore.nativeEngineSession()
             val configured = RouteMode.configured(profile.yamlContent)
             val bootMode = MeowCore.nativeEngineMode()?.let(RouteMode::fromWire) ?: configured
             val profileMode = if (routeMode.isEmpty()) bootMode else configured
-            wifiModes.attach(engineSession, profileMode, bootMode, ::networkChanged)
+            wifiModes.attach(engineSession, profileMode, ::networkChanged)
         }
         this@MeowInstance.meter = meter
         // Before the service reports Connected, which is when the UI starts
