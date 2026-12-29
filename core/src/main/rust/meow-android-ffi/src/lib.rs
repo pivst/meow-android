@@ -108,6 +108,7 @@ where
 pub(crate) struct EngineState {
     session_id: u64,
     observation: u64,
+    force_repair: bool,
     raw_config: Arc<RwLock<meow_config::raw::RawConfig>>,
     pub(crate) tunnel: Tunnel,
     /// The API server's secret (see `engine::api_secret`); empty for none.
@@ -543,6 +544,7 @@ async fn start_engine_async(
     meow_common::logbook::engine_started(&config_source);
     Ok(EngineState {
         observation: 0,
+        force_repair: false,
         session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         raw_config,
         tunnel,
@@ -721,6 +723,10 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     let Some(state) = engine.as_mut().filter(|s| s.session_id == session) else {
         return 0;
     };
+    // A pending PUT can restore Direct and a later PATCH can hide it
+    // before repair. Keep the obligation across successive leaves.
+    let lane = meow_api::routes::CONFIG_MUTATION.try_lock();
+    state.force_repair |= lane.is_err();
     state.observation += 1;
     system_dns::install(Some(state), &[]);
     let overlay = state.live_dns.wifi_active();
@@ -758,15 +764,16 @@ fn apply_wifi(
 ) -> bool {
     block_on_worker(async move {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        let engine = ENGINE.lock();
-        let Some(state) = engine.as_ref().filter(|s| s.current(session, observed)) else {
+        let mut engine = ENGINE.lock();
+        let Some(state) = engine.as_mut().filter(|s| s.current(session, observed)) else {
             return false;
         };
         let wifi = mode == TunnelMode::Direct && network != 0 && !servers.is_empty();
         if !wifi {
             state.live_dns.set_wifi(&state.tunnel, None);
         }
-        state.publish_mode(mode, false);
+        state.publish_mode(mode, state.force_repair);
+        state.force_repair = false;
         if wifi {
             state
                 .live_dns

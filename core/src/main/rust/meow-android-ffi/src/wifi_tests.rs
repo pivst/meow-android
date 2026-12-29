@@ -106,3 +106,78 @@ fn pending_aba_and_stop() {
     assert_eq!(leave_wifi(session, Direct, true), 0);
     assert_eq!(engine::tunnel().unwrap().mode(), Rule);
 }
+
+#[test]
+fn dashboard_put_leave_relay_patch_repair() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    let _serial = SERIAL.lock();
+    let _running = start(
+        "rules: ['MATCH,REJECT']",
+        DnsUpstreams::Builtin,
+        "dashboard",
+    );
+    let session = id();
+    let tunnel = engine::tunnel().unwrap();
+    let raw = ENGINE.lock().as_ref().unwrap().raw_config.clone();
+    let commit = |mode: TunnelMode| {
+        let mut config = raw.write();
+        config.mode = Some(mode.to_string());
+        tunnel.set_mode(mode);
+    };
+    assert!(enter(session, 0));
+    // Stop the PUT just before mode publication, holding the real mutation lane.
+    let put = CONFIG_MUTATION.try_lock().unwrap();
+    let next = leave_wifi(session, Rule, true);
+    assert_eq!(tunnel.mode(), Rule);
+    commit(Direct);
+    drop(put);
+    let rt = get_runtime();
+    let (app, mut server, relay) = rt.block_on(async {
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = TcpStream::connect(inbound.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (client, _) = inbound.accept().await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = destination.local_addr().unwrap();
+        let metadata = meow_common::Metadata {
+            dst_ip: Some(dst.ip()),
+            dst_port: dst.port(),
+            ..Default::default()
+        };
+        let inner = tunnel.inner().clone();
+        let relay = tokio::spawn(async move {
+            meow_tunnel::tcp::handle_tcp(&inner, Box::new(client), metadata).await
+        });
+        app.write_all(b"probe").await.unwrap();
+        let (mut server, _) = tokio::time::timeout(Duration::from_secs(5), destination.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 5];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"probe");
+        (app, server, relay)
+    });
+    let patch = CONFIG_MUTATION.try_lock().unwrap();
+    commit(Rule);
+    drop(patch);
+    // A stale repair must not consume the force bit.
+    assert!(!enter(session, 0));
+    assert_eq!(tunnel.statistics().active_connection_count(), 1);
+    assert!(apply_wifi(session, next, Rule, 0, vec![]));
+    assert_eq!(tunnel.statistics().active_connection_count(), 0);
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+    });
+    drop(app);
+    let stable = tunnel.inner().udp_flush_watch();
+    assert!(apply_wifi(session, next, Rule, 0, vec![]));
+    assert!(!stable.is_flushed());
+}
