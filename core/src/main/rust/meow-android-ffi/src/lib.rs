@@ -408,6 +408,17 @@ async fn start_engine_async(
         config.raw.mode = Some(mode.to_string());
     }
 
+    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
+    meow_common::set_global_ua(meow_config::validate_global_ua(
+        config.raw.global_ua.as_deref(),
+    )?);
+    meow_common::dial::set_tcp_concurrent(meow_config::effective_tcp_concurrent(
+        config.raw.tcp_concurrent,
+    ));
+    meow_common::set_outbound_tcp_keepalive(meow_config::resolve_outbound_tcp_keepalive(
+        &config.raw,
+    )?);
+
     // Install the global host-resolver hook so `meow_common::connect_tcp_host`
     // (used by every proxy adapter that dials by hostname — Trojan, VLESS,
     // SS, SOCKS5, HTTP, …) routes the lookup through meow-rs's own
@@ -437,6 +448,7 @@ async fn start_engine_async(
         Arc::clone(&config.dns.resolver_slot),
         config.direct_policy.clone(),
     );
+    tunnel.set_selection_backing(Arc::clone(&config.selection));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_mode(config.general.mode);
@@ -445,6 +457,7 @@ async fn start_engine_async(
     // in both directions, which TUN netstack flows need since keepalive
     // never reaches them.
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    tunnel.set_process_lookup_mode(config.general.find_process_mode);
     let checks = group_checks(&config);
     tunnel.update_routing_with_https(
         config.proxies,
@@ -1268,5 +1281,140 @@ rules:
         meow_common::logbook::uninstall();
         let _ = std::fs::remove_dir_all(&dir);
         joined.expect("1 MB caller thread panicked");
+    }
+
+    #[test]
+    fn startup_applies_profile_settings_and_resets_them_on_restart() {
+        use crate::engine::DnsUpstreams::Profile;
+        use crate::test_support::{start, SERIAL};
+        let _serial = SERIAL.lock();
+        let snapshot = || {
+            let engine = crate::ENGINE.lock();
+            let tunnel = &engine.as_ref().unwrap().tunnel;
+            let ka = meow_common::outbound_tcp_keepalive();
+            (
+                meow_proxy::health::unified_delay(),
+                meow_common::global_ua().as_deref().map(str::to_owned),
+                meow_common::dial::tcp_concurrent(),
+                (
+                    ka.enabled,
+                    ka.idle.as_secs(),
+                    ka.interval.as_secs(),
+                    ka.probes,
+                ),
+                tunnel.process_lookup_mode().as_str(),
+                tunnel.selection_backing().attach(true).is_some(),
+            )
+        };
+        let first = start(
+            "unified-delay: true
+global-ua: test-agent
+tcp-concurrent: false
+disable-keep-alive: true
+keep-alive-idle: 42
+keep-alive-interval: 12
+find-process-mode: always
+profile: {store-selected: true}
+rules: ['MATCH,DIRECT']",
+            Profile,
+            "settings-first",
+        );
+        let actual = snapshot();
+        drop(first);
+        let second = start("rules: ['MATCH,DIRECT']", Profile, "settings-second");
+        assert_eq!(
+            actual,
+            (
+                true,
+                Some("test-agent".into()),
+                false,
+                (false, 42, 12, 9),
+                "always",
+                true
+            )
+        );
+        assert_eq!(
+            snapshot(),
+            (false, None, true, (true, 15, 15, 9), "strict", true)
+        );
+        drop(second);
+        let _third = start(
+            "find-process-mode: off\nprofile: {store-selected: false}\nrules: ['MATCH,DIRECT']",
+            Profile,
+            "settings-disabled",
+        );
+        assert_eq!(
+            snapshot(),
+            (false, None, true, (true, 15, 15, 9), "off", false)
+        );
+    }
+
+    #[test]
+    fn startup_rejects_invalid_profile_settings() {
+        use crate::engine::DnsUpstreams::Profile;
+        let _serial = crate::test_support::SERIAL.lock();
+        let _home =
+            crate::test_support::start("rules: ['MATCH,DIRECT']", Profile, "settings-invalid");
+        crate::stop_engine();
+        let path =
+            std::path::PathBuf::from(crate::HOME_DIR.lock().as_ref().unwrap()).join("config.yaml");
+        for invalid in [
+            "keep-alive-interval: 32768",
+            "global-ua: \"bad\\nheader\"",
+            "find-process-mode: unknown",
+        ] {
+            std::fs::write(&path, format!("{invalid}\nrules: ['MATCH,DIRECT']")).unwrap();
+            assert_eq!(
+                crate::start_engine(None, None, None, Profile, false),
+                -1,
+                "{invalid}"
+            );
+            assert!(crate::ENGINE.lock().is_none());
+            assert!(!crate::get_error().is_empty());
+        }
+    }
+
+    #[test]
+    fn shadowsocks_plugins_are_compiled_in() {
+        let _serial = crate::test_support::SERIAL.lock();
+        let yaml = "
+proxies:
+  - name: ss-obfs
+    type: ss
+    server: 192.0.2.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: example.test
+  - name: ss-v2ray
+    type: ss
+    server: 192.0.2.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket
+      host: example.test
+rules:
+  - MATCH,DIRECT
+";
+        let stripped =
+            crate::engine::strip_and_inject(yaml, crate::engine::DnsUpstreams::Profile, false)
+                .expect("strip_and_inject");
+        let cfg =
+            crate::block_on_worker(
+                async move { meow_config::load_config_from_str(&stripped).await },
+            )
+            .expect("Shadowsocks plugins should parse");
+        for name in ["ss-obfs", "ss-v2ray"] {
+            assert!(
+                cfg.proxies.contains_key(name),
+                "missing parsed proxy '{name}'"
+            );
+        }
     }
 }
