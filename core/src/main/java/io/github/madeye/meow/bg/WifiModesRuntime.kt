@@ -41,12 +41,15 @@ internal class WifiModesRuntime(
     private val refreshPending = AtomicBoolean()
     // The service is the sole writer. Only advance cached state after a successful write.
     @Volatile private var savedDefault = RouteModeStore.default.load()
+    // FIFO only. Attach and successful default edits publish once even when off.
+    private var appliedSession: Long? = null
     private val controller = WifiModeController(
         WifiModeStore.default.load(), WifiModeStore.default::save, Build.VERSION.SDK_INT,
         initialRevision = android.os.SystemClock.elapsedRealtimeNanos(),
     ) {
         RouteModeStore.default.save(it)
         savedDefault = it
+        appliedSession = null
     }
     private var access = WifiIdentity.access(context)
     private var readingName = controller.enabled && access == WifiIdentity.Access.Ready
@@ -99,11 +102,13 @@ internal class WifiModesRuntime(
         val old = session ?: return
         val saved = savedDefault
         val base = saved ?: old.profileMode
-        val stamp = MeowCore.nativeLeaveWifi(old.id, base.wire, moved)
+        val automatic = controller.enabled
+        val stamp = MeowCore.nativeLeaveWifi(old.id, if (automatic) base.wire else "", moved)
         session = old.copy(observed = stamp)
         // Withdraw stale status and actions too, even if the FIFO is stalled.
         lastState?.let {
-            val baseState = WifiModeState(config = it.config, defaultMode = base, mode = base,
+            val baseState = WifiModeState(config = it.config, defaultMode = base,
+                mode = if (automatic) base else engineMode(base),
                 followsProfile = saved == null, engineRunning = !stopping, revision = it.revision)
             lastState = baseState
             publish(baseState)
@@ -226,22 +231,26 @@ internal class WifiModesRuntime(
     private fun defaultMode(running: Session?): RouteMode =
         savedDefault ?: running?.profileMode ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
 
+    private fun engineMode(fallback: RouteMode) = MeowCore.nativeEngineMode()?.let(RouteMode::fromWire) ?: fallback
+
     private fun reconcile(
         running: Session?, physical: PhysicalNetworkSnapshot?, access: WifiIdentity.Access,
     ): Boolean {
         val desired = controller.state(defaultMode(running), access)
         val network = physical?.network?.networkHandle ?: 0L
         val handle = desired.dnsHandle(Build.VERSION.SDK_INT, network)
+        val publishMode = desired.config.enabled || appliedSession != running?.id
         val success = running == null || MeowCore.nativeSetWifiMode(
-            running.id, running.observed, desired.mode.wire, desired.pinHandle(network), handle,
+            running.id, running.observed, if (publishMode) desired.mode.wire else "", desired.pinHandle(network), handle,
         )
+        if (success) appliedSession = running?.id
         if (session !== running) return false
         val provider = if (Build.VERSION.SDK_INT >= 29) {
             physical?.links?.privateDnsServerName
         } else null
         val applied = desired.copy(
             privateDnsProvider = provider,
-            mode = if (success) desired.mode else MeowCore.nativeEngineMode()?.let(RouteMode::fromWire) ?: desired.defaultMode,
+            mode = if (running == null || success && publishMode) desired.mode else engineMode(desired.defaultMode),
             followsProfile = savedDefault == null,
             engineRunning = running != null,
             modeApplied = success,

@@ -41,6 +41,7 @@ data class WifiModeState(
         }
         val source = when {
             !modeApplied -> R.string.routing_engine
+            !config.enabled && mode != defaultMode -> R.string.routing_dashboard
             overrideMode != null -> R.string.routing_temporary
             matched != null -> R.string.routing_saved
             followsProfile -> R.string.routing_profile

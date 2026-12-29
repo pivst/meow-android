@@ -108,7 +108,7 @@ where
 pub(crate) struct EngineState {
     session_id: u64,
     observation: tokio::sync::watch::Sender<u64>,
-    force_repair: bool,
+    force_repair: Option<TunnelMode>,
     raw_config: Arc<RwLock<meow_config::raw::RawConfig>>,
     pub(crate) tunnel: Tunnel,
     /// The API server's secret (see `engine::api_secret`); empty for none.
@@ -544,7 +544,7 @@ async fn start_engine_async(
     meow_common::logbook::engine_started(&config_source);
     Ok(EngineState {
         observation: tokio::sync::watch::channel(0).0,
-        force_repair: false,
+        force_repair: None,
         session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         raw_config,
         tunnel,
@@ -723,7 +723,8 @@ impl EngineState {
 
 // The observer never waits for the mutation lane. Return the new stamp for
 // its queued repair. Zero is reserved for a detached or replaced session.
-fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
+fn leave_wifi(session: u64, base: impl Into<Option<TunnelMode>>, moved: bool) -> u64 {
+    let base = base.into();
     let _runtime = get_runtime().enter();
     let mut engine = ENGINE.lock();
     let Some(state) = engine.as_mut().filter(|s| s.session_id == session) else {
@@ -732,7 +733,11 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     // A pending PUT can restore Direct and a later PATCH can hide it
     // before repair. Keep the obligation across successive leaves.
     let lane = meow_api::routes::CONFIG_MUTATION.try_lock();
-    state.force_repair |= lane.is_err();
+    if lane.is_err() || state.force_repair.is_some() {
+        // Disabling automation also needs this repair, even though its
+        // queued refresh will no longer supply a mode.
+        state.force_repair = base.or(state.force_repair);
+    }
     state.observation.send_modify(|n| *n += 1);
     // Do not let new dials refill a reset pool on the old network, or
     // let a still-Direct flow fall through to an unbound socket.
@@ -743,7 +748,11 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     system_dns::install(Some(state), &[], moved);
     let overlay = state.live_dns.wifi_active();
     state.live_dns.set_wifi(&state.tunnel, None);
-    state.publish_mode(base, overlay || pinned, moved);
+    if let Some(base) = base {
+        state.publish_mode(base, overlay || pinned, moved);
+    } else if moved {
+        outbound::handover(state, None);
+    }
     #[cfg(test)]
     crate::wifi_tests::checkpoint();
     protect::PIN.store(0, Ordering::Release);
@@ -762,10 +771,15 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeLeaveWifi(
     let Ok(raw) = env.get_string(&base) else {
         return 0;
     };
-    let Ok(mode) = String::from(raw).parse() else {
+    let Ok(mode) = wifi_mode(&String::from(raw)) else {
         return 0;
     };
     leave_wifi(session as u64, mode, moved != JNI_FALSE) as jlong
+}
+
+// An empty mode leaves both dashboard views alone.
+fn wifi_mode(raw: &str) -> Result<Option<TunnelMode>, String> {
+    (!raw.is_empty()).then(|| raw.parse()).transpose()
 }
 
 #[cfg(test)]
@@ -782,16 +796,20 @@ fn apply_wifi(
 fn apply_pinned(
     session: u64,
     observed: u64,
-    mode: TunnelMode,
+    mode: impl Into<Option<TunnelMode>>,
     pin: u64,
     network: u64,
     servers: impl FnOnce() -> Vec<std::net::SocketAddr> + Send + 'static,
 ) -> bool {
+    let mode = mode.into();
     block_on_worker(async move {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let mut engine = ENGINE.lock();
         let Some(state) = engine.as_mut().filter(|s| s.current(session, observed)) else {
             return false;
+        };
+        let Some(mode) = mode.or(state.force_repair) else {
+            return true;
         };
         // Read the same normalized list as system DNS, after the lane wait.
         let servers = if network == 0 { Vec::new() } else { servers() };
@@ -804,7 +822,7 @@ fn apply_pinned(
         if pin != 0 {
             protect::PIN.store(pin, Ordering::Release);
         }
-        if state.publish_mode(mode, state.force_repair || changed, false) {
+        if state.publish_mode(mode, state.force_repair.is_some() || changed, false) {
             // Mode changes also invalidate forced routes without making later
             // observations of this same network stale.
             state.observation.send_modify(|_| {});
@@ -812,7 +830,7 @@ fn apply_pinned(
         if pin == 0 {
             protect::PIN.store(0, Ordering::Release);
         }
-        state.force_repair = false;
+        state.force_repair = None;
         if wifi {
             state
                 .live_dns
@@ -835,7 +853,7 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     let Ok(raw_mode) = env.get_string(&raw_mode) else {
         return JNI_FALSE;
     };
-    let Ok(mode) = String::from(raw_mode).parse() else {
+    let Ok(mode) = wifi_mode(&String::from(raw_mode)) else {
         return JNI_FALSE;
     };
     apply_pinned(

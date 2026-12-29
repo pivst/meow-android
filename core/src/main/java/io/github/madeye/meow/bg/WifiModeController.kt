@@ -15,7 +15,7 @@ internal class WifiModeController(
     initialRevision: Long = 0,
     private val saveDefault: (RouteMode?) -> Unit,
 ) {
-    var config = initialConfig
+    @Volatile var config = initialConfig
         private set
     val enabled get() = WifiIdentity.supported(api) && config.enabled
     private var identity = WifiIdentity()

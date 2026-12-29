@@ -2,6 +2,7 @@
     <string name="routing_rule">Rule</string>
     <string name="routing_global">Global</string>
     <string name="routing_direct">Direct</string>
+    <string name="routing_dashboard">Dashboard</string>
     <string name="routing_engine">Engine</string>
     <string name="routing_temporary">Temporary</string>
     <string name="routing_saved">Wi-Fi rule</string>

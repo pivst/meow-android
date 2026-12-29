@@ -1705,7 +1705,7 @@ mod tests {
         assert!(crate::apply_wifi(id, next, Rule, 0, vec![]));
         assert!(Arc::ptr_eq(&second, &pair(5)));
         assert_eq!(resets.load(Ordering::SeqCst), 1);
-        crate::leave_wifi(id, Rule, true);
+        crate::leave_wifi(id, None, true);
         assert_eq!(resets.load(Ordering::SeqCst), 2);
         assert!(tunnel.inner().nat_table.is_empty());
     }

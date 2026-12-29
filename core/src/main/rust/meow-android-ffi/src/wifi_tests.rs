@@ -370,3 +370,45 @@ fn handover_blocks_dials_and_retires_pool_users_before_unpin() {
     assert_eq!(tunnel.mode(), Rule);
     assert_eq!(dial(), Some(0));
 }
+
+#[test]
+fn dashboard_owns_mode_after_disable_even_across_handover() {
+    let _serial = SERIAL.lock();
+    let _running = start("rules: ['MATCH,DIRECT']", DnsUpstreams::Builtin, "manual");
+    let session = id();
+    let tunnel = engine::tunnel().unwrap();
+    let raw = ENGINE.lock().as_ref().unwrap().raw_config.clone();
+    let dashboard = || {
+        raw.write().mode = Some("global".into());
+        tunnel.set_mode(TunnelMode::Global);
+    };
+    let keep = wifi_mode("").unwrap();
+    assert_eq!(keep, None);
+    assert!(wifi_mode("invalid").is_err());
+    let tick = |stamp| apply_pinned(session, stamp, keep, 0, 0, Vec::new);
+    assert!(enter(session, 0));
+    let writer = CONFIG_MUTATION.try_lock().unwrap();
+    let off = leave_wifi(session, Rule, false);
+    dashboard();
+    drop(writer);
+    // The pending repair belongs to the disable, even with an empty mode.
+    assert!(tick(off));
+    assert_eq!(tunnel.mode(), Rule);
+    dashboard();
+    let old = tunnel.inner().udp_flush_watch();
+    assert!(tick(off));
+    assert_eq!(tunnel.mode(), TunnelMode::Global);
+    assert!(!old.is_flushed());
+    let writer = CONFIG_MUTATION.try_lock().unwrap();
+    let moved = leave_wifi(session, keep, true);
+    drop(writer);
+    assert!(old.is_flushed());
+    let fresh = tunnel.inner().udp_flush_watch();
+    assert!(!tick(off));
+    assert!(tick(moved));
+    assert!(!fresh.is_flushed());
+    assert_eq!(tunnel.mode(), TunnelMode::Global);
+    assert_eq!(raw.read().mode.as_deref(), Some("global"));
+    assert!(apply_wifi(session, moved, Direct, 0, vec![]));
+    assert_eq!(tunnel.mode(), Direct);
+}
