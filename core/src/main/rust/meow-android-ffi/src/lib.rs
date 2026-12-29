@@ -413,6 +413,7 @@ async fn start_engine_async(
     // `28.0.0.0/8` address. `proxy_resolver` is the config's
     // `proxy-server-nameserver` pool, used for proxy-server hostnames when set.
     // Unconditional, as meow-app does on the VPN platforms.
+    config.dns.resolver.activate_fake_ip_persistence();
     meow_common::set_host_resolver(Arc::new(
         meow_dns::ResolverHostHook::new_with_proxy_resolver(
             Arc::clone(&config.dns.resolver),
@@ -432,6 +433,7 @@ async fn start_engine_async(
         config.direct_policy.clone(),
     );
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
+    tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
     // The profile's `tcp-idle-timeout` (off unless set): ends relays silent
@@ -439,11 +441,12 @@ async fn start_engine_async(
     // never reaches them.
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
     let checks = group_checks(&config);
-    tunnel.update_routing(
+    tunnel.update_routing_with_https(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.https,
     );
     {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
@@ -812,6 +815,30 @@ fn stop_engine() {
         );
         for handle in state._handles {
             handle.abort();
+        }
+        // The Wi-Fi overlay shares both pools with its retained profile.
+        // Keep ENGINE until the final snapshot is ready for a fast restart,
+        // but never join a stalled filesystem operation on the JNI thread.
+        let resolver = state.tunnel.resolver();
+        meow_common::clear_host_resolver();
+        drop(state.live_dns);
+        drop(state.tunnel);
+        // Freeze synchronously even when both blocking workers are busy.
+        // Enter the runtime so retirement never falls back to inline I/O.
+        let _runtime = get_runtime().enter();
+        resolver.retire_replaced_fake_ip(None);
+        let (done, result) = std::sync::mpsc::channel();
+        get_runtime().spawn_blocking(move || {
+            // Serialized with retirement by the kernel. A clean store is
+            // a no-op, a failed snapshot is retried while still dirty.
+            let status = resolver.shutdown_fake_ip();
+            drop(resolver);
+            let _ = done.send(status);
+        });
+        match result.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("fake-IP shutdown failed: {e}"),
+            Err(e) => tracing::warn!("fake-IP shutdown did not finish: {e}"),
         }
         meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested("app"));
     }

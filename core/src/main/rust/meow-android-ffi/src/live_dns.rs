@@ -91,8 +91,17 @@ impl WifiDns {
     }
 
     fn publish(&self, tunnel: &Tunnel) {
-        tunnel.set_resolver(Arc::clone(&self.resolver), true);
+        // Match install_resolver_everywhere without briefly exposing profile
+        // DNS in the TUN slot. Only the host hook uses the profile directly.
+        publish_scoped(tunnel, Arc::clone(&self.resolver), true);
     }
+}
+
+fn publish_scoped(tunnel: &Tunnel, next: Arc<Resolver>, enabled: bool) {
+    let previous = tunnel.resolver();
+    next.activate_fake_ip_persistence();
+    tunnel.set_resolver(Arc::clone(&next), enabled);
+    previous.retire_replaced_fake_ip(Some(&next));
 }
 
 impl LiveDns {
@@ -178,7 +187,7 @@ impl LiveDns {
                     .profile
                     .resolver
                     .restore_reverse_cache(active.resolver.reverse_cache_snapshot());
-                tunnel.set_resolver(active.profile.resolver, active.profile.enabled)
+                publish_scoped(tunnel, active.profile.resolver, active.profile.enabled)
             }
             (None, None) => {}
         }
@@ -254,6 +263,7 @@ impl LiveDns {
             {
                 dns.resolver
                     .restore_reverse_cache(active.profile.resolver.reverse_cache_snapshot());
+                dns.resolver.activate_fake_ip_persistence();
                 meow_common::set_host_resolver(Arc::new(
                     meow_dns::ResolverHostHook::new_with_proxy_resolver(
                         Arc::clone(&dns.resolver),
@@ -325,6 +335,70 @@ mod tests {
     };
     use std::net::IpAddr;
     use std::time::Duration;
+
+    // Keep an outstanding reader across stop. A restart must see the last
+    // answer even before the file store's debounce timer would have fired.
+    fn check_persistence(name: &str, switch_dns: bool, wifi: bool) {
+        let _serial = SERIAL.lock();
+        let rt = crate::get_runtime();
+        let _engine = start(
+            "profile: {store-fake-ip: true}\ndns: {nameserver: [127.0.0.1]}\nrules: ['MATCH,DIRECT']\n",
+            DnsUpstreams::Profile,
+            name,
+        );
+        let profile = resolver();
+        let fake = rt.block_on(profile.lookup_ipv4("pending.example")).unwrap();
+        assert!(profile.is_fake_ip(fake));
+        if wifi {
+            let session = crate::ENGINE.lock().as_ref().unwrap().session_id;
+            assert!(crate::set_wifi_mode(
+                session,
+                Some(meow_common::TunnelMode::Direct),
+                41,
+                vec!["127.0.0.1:53".parse().unwrap()]
+            ));
+        }
+        if switch_dns {
+            let old = resolver();
+            switch(DnsUpstreams::Builtin).unwrap();
+            assert!(!Arc::ptr_eq(&old, &resolver()));
+        }
+        let active = resolver();
+        assert_eq!(
+            active.reverse_lookup(fake).as_deref(),
+            Some("pending.example")
+        );
+        crate::stop_engine();
+        assert_eq!(
+            crate::start_engine(None, None, None, DnsUpstreams::Profile, false),
+            0
+        );
+        assert_eq!(
+            resolver().reverse_lookup(fake).as_deref(),
+            Some("pending.example")
+        );
+        assert_eq!(rt.block_on(profile.lookup_ipv4("retired.example")), None);
+    }
+
+    #[test]
+    fn persistent_fake_ip_at_stop() {
+        check_persistence("persist-stop", false, false);
+    }
+
+    #[test]
+    fn persistent_fake_ip_after_live_switch() {
+        check_persistence("persist-live", true, false);
+    }
+
+    #[test]
+    fn persistent_fake_ip_on_wifi() {
+        check_persistence("persist-wifi", false, true);
+    }
+
+    #[test]
+    fn persistent_fake_ip_after_live_switch_on_wifi() {
+        check_persistence("persist-both", true, true);
+    }
 
     fn resolver() -> Arc<meow_dns::Resolver> {
         engine::tunnel().unwrap().resolver()
