@@ -144,10 +144,10 @@ internal class WifiModesRuntime(
     }
 
     fun refresh() {
-        val expected = session
+        // A coalesced refresh samples current access, even after a leave.
         if (refreshPending.compareAndSet(false, true)) observer.post {
             refreshPending.set(false)
-            if (session === expected) observe()
+            observe()
         }
     }
 
