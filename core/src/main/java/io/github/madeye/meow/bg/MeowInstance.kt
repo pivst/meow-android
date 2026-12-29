@@ -156,6 +156,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         }
         val meter = NetworkTrafficMeter(startedAt = System.currentTimeMillis())
         var outbound: Network? = null
+        var seenOutbound = false
         fun networkChanged(network: Network?, capabilities: NetworkCapabilities?) {
             underlying.update(network)
             // Every network change also re-reads the zone: one that moves
@@ -169,14 +170,12 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
                 MeowCore.nativeGetUploadTraffic(),
                 MeowCore.nativeGetDownloadTraffic(),
             )
-            if (network == null) return
-            // What the engine opened on the network before (connections,
-            // pooled and QUIC sessions, DNS upstreams) is cut off with it or
-            // left on a network no longer in use: it is torn down for the
-            // apps and the engine to redial, as FlClash does.
-            if (wifiModes == null && outbound != null && network != outbound) {
-                MeowCore.nativeResetOutbound(network.describe(capabilities))
+            // The first confirmation establishes the baseline. After a loss
+            // even the same network must resume the suspended checks.
+            if (wifiModes == null && seenOutbound && network != outbound) {
+                MeowCore.nativeResetOutbound(network?.describe(capabilities).orEmpty())
             }
+            if (network != null) seenOutbound = true
             outbound = network
         }
         engineSession = MeowCore.nativeEngineSession()

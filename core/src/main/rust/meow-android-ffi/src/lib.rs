@@ -109,6 +109,7 @@ pub(crate) struct EngineState {
     session_id: u64,
     observation: tokio::sync::watch::Sender<u64>,
     force_repair: Option<TunnelMode>,
+    outbound_epoch: u64,
     raw_config: Arc<RwLock<meow_config::raw::RawConfig>>,
     pub(crate) tunnel: Tunnel,
     /// The API server's secret (see `engine::api_secret`); empty for none.
@@ -558,6 +559,7 @@ async fn start_engine_async(
     Ok(EngineState {
         observation: tokio::sync::watch::channel(0).0,
         force_repair: None,
+        outbound_epoch: 0,
         session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         raw_config,
         tunnel,

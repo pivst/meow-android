@@ -42,7 +42,16 @@ pub(super) fn deliver(session: u64, observed: u64, raw: &[String], moved: bool) 
     {
         return false;
     }
-    install(engine.as_ref(), raw, moved)
+    let installed = install(engine.as_ref(), raw, moved);
+    // Only the observer supplies a leave stamp. Its moved delivery means
+    // the replacement is confirmed, even with an empty server list. The
+    // standalone callback uses stamp zero and resumes after its own reset.
+    if moved && observed != 0 {
+        if let Some(state) = engine.as_ref() {
+            state.tunnel.set_outbound_network_available(true);
+        }
+    }
+    installed
 }
 
 pub(crate) fn read_string_array(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {

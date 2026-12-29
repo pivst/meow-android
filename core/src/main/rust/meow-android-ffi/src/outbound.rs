@@ -25,7 +25,10 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeResetOutbo
     _class: JClass,
     network: JString,
 ) {
-    let network: String = env.get_string(&network).map(Into::into).unwrap_or_default();
+    let Ok(network) = env.get_string(&network) else {
+        return;
+    };
+    let network = String::from(network);
     let _ = reset(network);
 }
 
@@ -33,12 +36,23 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeResetOutbo
 /// apps' connections through the TUN among them) and UDP sessions are
 /// closed, pooled upstream DNS connections dropped, and the pooled sessions
 /// of every proxy and group reset, provider members no group uses included.
-/// Recorded as a [`NETWORK_CHANGE`]. `None` while no engine runs.
+/// Recorded as a [`NETWORK_CHANGE`]. Returns `None` for a loss notification
+/// (pause checks only) or while no engine runs.
 fn reset(network: String) -> Option<tokio::task::JoinHandle<()>> {
-    let (tunnel, providers) = {
-        let engine = ENGINE.lock();
-        let engine = engine.as_ref()?;
-        (engine.tunnel.clone(), Arc::clone(&engine.proxy_providers))
+    let (tunnel, providers, epoch) = {
+        let mut engine = ENGINE.lock();
+        let engine = engine.as_mut()?;
+        engine.outbound_epoch += 1;
+        engine.tunnel.set_outbound_network_available(false);
+        if network.is_empty() {
+            // Loss only. Keep teardown on the replacement callback.
+            return None;
+        }
+        (
+            engine.tunnel.clone(),
+            Arc::clone(&engine.proxy_providers),
+            engine.outbound_epoch,
+        )
     };
     Some(get_runtime().spawn(async move {
         // Collected first: no DashMap shard lock is held across the flush.
@@ -47,6 +61,14 @@ fn reset(network: String) -> Option<tokio::task::JoinHandle<()>> {
             .flat_map(|entry| entry.value().proxies())
             .collect();
         let flush = tunnel.flush_for_outbound_interface_change(TrackedTcp::Cancel, members);
+        // A later loss may have overtaken this background reset.
+        let engine = ENGINE.lock();
+        if engine.as_ref().is_some_and(|state| {
+            Arc::ptr_eq(state.tunnel.inner(), tunnel.inner()) && state.outbound_epoch == epoch
+        }) {
+            tunnel.set_outbound_network_available(true);
+        }
+        drop(engine);
         record(&network, flush);
     }))
 }
@@ -63,6 +85,9 @@ fn record(network: &str, flush: OutboundFlush) {
 // As in flush_for_outbound_interface_change, invalidate sessions before
 // retiring their users. Mode retirement itself flushes UDP exactly once.
 pub(super) fn handover(state: &crate::EngineState, mode: Option<meow_common::TunnelMode>) {
+    // Both retirement paths can run while new dials are blocked. The
+    // matching physical-network delivery resumes probes after unpinning.
+    state.tunnel.set_outbound_network_available(false);
     let members: Vec<_> = state
         .proxy_providers
         .iter()
@@ -121,6 +146,28 @@ mod tests {
     use super::*;
     use crate::test_support::SERIAL;
     use meow_common::logbook::Query;
+
+    #[test]
+    fn loss_pauses_checks_until_the_background_reset_completes() {
+        let _serial = SERIAL.lock();
+        let _running = crate::test_support::start(
+            "proxy-groups: [{name: auto, type: url-test, proxies: [REJECT], lazy: true, interval: 300, url: 'http://probe.invalid/'}]\nrules: ['MATCH,auto']",
+            crate::engine::DnsUpstreams::Builtin,
+            "outbound-health",
+        );
+        let route = crate::engine::tunnel().unwrap().route_snapshot();
+        let group = &route.proxies["auto"];
+        let probes = || route.proxies["REJECT"].health().delay_history().len();
+        assert!(reset(String::new()).is_none());
+        group.unwrap_proxy(&Default::default(), true).unwrap();
+        get_runtime().block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(probes(), 0);
+            reset("replacement".into()).unwrap().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(probes(), 1);
+        });
+    }
 
     #[test]
     fn the_message_counts_what_was_torn_down() {

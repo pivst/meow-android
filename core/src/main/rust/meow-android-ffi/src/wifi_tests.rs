@@ -412,3 +412,43 @@ fn dashboard_owns_mode_after_disable_even_across_handover() {
     assert!(apply_wifi(session, moved, Direct, 0, vec![]));
     assert_eq!(tunnel.mode(), Direct);
 }
+
+#[test]
+fn refresh_groups_only_after_the_replacement_network_arrives() {
+    use std::time::Duration;
+
+    let _serial = SERIAL.lock();
+    let _running = start(
+        "proxy-groups: [{name: auto, type: url-test, proxies: [REJECT], lazy: true, interval: 300, url: 'http://probe.invalid/'}]\nrules: ['MATCH,auto']",
+        DnsUpstreams::Builtin,
+        "handover-health",
+    );
+    let session = id();
+    let tunnel = engine::tunnel().unwrap();
+    let route = tunnel.route_snapshot();
+    let group = &route.proxies["auto"];
+    let probes = || route.proxies["REJECT"].health().delay_history().len();
+    let settle =
+        || get_runtime().block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    group.unwrap_proxy(&Default::default(), true).unwrap();
+    settle();
+    assert_eq!(probes(), 1);
+    assert!(enter(session, 0));
+    let next = leave_wifi(session, Rule, true);
+    assert!(!system_dns::deliver(session, 0, &[], true));
+    system_dns::deliver(session, next, &["192.0.2.53".into()], false);
+    settle();
+    assert_eq!(probes(), 1);
+    // A network can be available even when it advertises no DNS servers.
+    assert!(system_dns::deliver(session, next, &[], true));
+    settle();
+    assert_eq!(probes(), 2);
+    assert!(system_dns::deliver(
+        session,
+        next,
+        &["192.0.2.53".into()],
+        false
+    ));
+    settle();
+    assert_eq!(probes(), 2);
+}
