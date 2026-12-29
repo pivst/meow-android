@@ -12,7 +12,9 @@ data class WifiModeState(
     val access: WifiIdentity.Access = WifiIdentity.Access.Ready,
     val defaultMode: RouteMode = RouteMode.Rule,
     val mode: RouteMode = RouteMode.Rule,
-    val generation: Long = 0,
+    /** Null while disconnected or awaiting confirmation of a physical network. */
+    val generation: Long? = null,
+    val revision: Long = 0,
     val overrideMode: RouteMode? = null,
     val followsProfile: Boolean = true,
     val engineRunning: Boolean = false,
@@ -20,36 +22,61 @@ data class WifiModeState(
     val privateDnsProvider: String? = null,
 ) {
     fun dnsHandle(api: Int, handle: Long): Long =
-        if (api >= 29 && config.enabled && wifi && mode == RouteMode.Direct && remembered?.usesWifiDns == true) handle else 0L
+        if (api >= 29 && mode == RouteMode.Direct && matched?.usesWifiDns == true) handle else 0L
 
     fun privateDnsNote(api: Int): String? = privateDnsProvider?.takeIf { api >= 29 && it.isNotBlank() }
 
     /** A saved rule stays editable even if automatic switching is off. */
     val remembered: WifiModeRule? get() = config.find(ssid)
+    val canSelect get() = !config.enabled || generation != null
+    val matched get() = if (config.enabled && wifi && generation != null) remembered else null
+    val target get() = WifiModeTarget(generation, matched, config.enabled, revision, defaultMode)
 
-    fun select(mode: RouteMode) =
-        WifiModeCommand.Select(mode, generation, remembered?.ssid.takeIf { config.enabled && wifi })
+    fun select(mode: RouteMode?) = WifiModeCommand.Select(mode, target)
+    fun setAsDefault() = WifiModeCommand.SetDefault(mode, target)
 
-    fun remember() = WifiModeCommand.SetRule(
-        requireNotNull(ssid), mode, generation = generation, create = remembered == null,
+    fun remember(dns: String? = null) = WifiModeCommand.SetRule(
+        target, requireNotNull(ssid), mode, dns, create = remembered == null, rememberCurrent = true,
     )
 }
 
+/** The small part of the rendered snapshot needed to validate a tap. */
+@Serializable
+data class WifiModeTarget(
+    val generation: Long?,
+    val rule: WifiModeRule?,
+    val enabled: Boolean,
+    val revision: Long,
+    val defaultMode: RouteMode,
+)
+
 @Serializable
 sealed interface WifiModeCommand {
-    @Serializable data object Refresh : WifiModeCommand
-    @Serializable data class Select(val mode: RouteMode, val generation: Long, val rule: String?) : WifiModeCommand
+    val target: WifiModeTarget?
+
+    @Serializable data object Refresh : WifiModeCommand {
+        override val target: WifiModeTarget? get() = null
+    }
+
+    /** Null resets a temporary choice. */
+    @Serializable data class Select(val mode: RouteMode?, override val target: WifiModeTarget) : WifiModeCommand
+    @Serializable data class SetDefault(val mode: RouteMode, override val target: WifiModeTarget) : WifiModeCommand
 
     /** Change the switch when present, otherwise set the default (null follows the profile). */
-    @Serializable data class Configure(val defaultMode: RouteMode? = null, val enabled: Boolean? = null) : WifiModeCommand
+    @Serializable data class Configure(
+        override val target: WifiModeTarget,
+        val defaultMode: RouteMode? = null,
+        val enabled: Boolean? = null,
+    ) : WifiModeCommand
 
-    /** Null mode forgets a rule. Only Remember targets the currently connected network. */
+    /** Null mode forgets a rule. Only Remember requires a matching connected network. */
     @Serializable data class SetRule(
+        override val target: WifiModeTarget,
         val ssid: String,
         val mode: RouteMode?,
         val dns: String? = null,
-        val generation: Long? = null,
         val create: Boolean = false,
+        val rememberCurrent: Boolean = false,
     ) : WifiModeCommand
 
     enum class Result { Applied, InvalidName, Duplicate, Failed }

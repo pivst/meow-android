@@ -11,62 +11,88 @@ import io.github.madeye.meow.preference.WifiModeState
 internal class WifiModeController(
     initialConfig: WifiModeConfig,
     private val saveConfig: (WifiModeConfig) -> Unit,
+    private val api: Int,
+    initialRevision: Long = 0,
     private val saveDefault: (RouteMode?) -> Unit,
 ) {
     var config = initialConfig
         private set
+    val enabled get() = WifiIdentity.supported(api) && config.enabled
     private var identity = WifiIdentity()
     private var override: RouteMode? = null
-    private var generation = 0L
-    private val matched get() = if (config.enabled && identity.isWifi) config.find(identity.name) else null
+    private var generation: Long? = null
+    private var revision = initialRevision
 
-    fun network(next: WifiIdentity, physicalGeneration: Long) {
-        if (generation != physicalGeneration || identity != next) clearOverride()
+    fun network(next: WifiIdentity, physicalGeneration: Long?) {
+        val confirmed = if (physicalGeneration == null) WifiIdentity() else next
+        if (generation == physicalGeneration && identity == confirmed) return
         generation = physicalGeneration
-        identity = next
-    }
-
-    fun clearOverride() {
+        identity = confirmed
+        // A -> pending -> A can reuse the same physical generation.
         override = null
+        revision++
     }
 
-    fun state(defaultMode: RouteMode, access: WifiIdentity.Access = WifiIdentity.Access.Ready) =
-        WifiModeState(
-            config = config, wifi = identity.isWifi, ssid = identity.name, access = access,
-            defaultMode = defaultMode, mode = override ?: matched?.routeMode ?: defaultMode,
-            generation = generation, overrideMode = override,
-        )
+    fun stop() {
+        override = null
+        revision++
+    }
 
-    fun execute(command: WifiModeCommand): Result {
+    fun state(defaultMode: RouteMode, access: WifiIdentity.Access = WifiIdentity.Access.Ready): WifiModeState {
+        val snapshot = WifiModeState(
+            config = if (enabled == config.enabled) config else config.copy(enabled = false),
+            wifi = identity.isWifi, ssid = identity.name, access = access,
+            defaultMode = defaultMode, generation = generation, revision = revision, overrideMode = override,
+        )
+        return snapshot.copy(mode = override ?: snapshot.matched?.routeMode ?: defaultMode)
+    }
+
+    fun execute(command: WifiModeCommand, defaultMode: RouteMode): Result {
+        val current = state(defaultMode)
+        if (command != WifiModeCommand.Refresh && command.target != current.target) return Result.Failed
         when (command) {
             WifiModeCommand.Refresh -> Unit
             is WifiModeCommand.Configure -> {
-                if (command.enabled == null) saveDefault(command.defaultMode)
-                else {
+                if (command.enabled == null) {
+                    writeDefault(command.defaultMode)
+                } else if (command.enabled != config.enabled) {
                     update(config.copy(enabled = command.enabled))
-                    clearOverride()
+                    override = null
                 }
             }
             is WifiModeCommand.Select -> {
-                val rule = matched
-                // A pending temporary pick must never become a default write.
-                if (command.generation != generation || command.rule != rule?.ssid) return Result.Failed
-                if (rule == null) saveDefault(command.mode)
-                else override = command.mode.takeUnless { it == rule.routeMode }
+                if (!current.canSelect) return Result.Failed
+                if (!enabled) {
+                    writeDefault(command.mode ?: return Result.Failed)
+                } else {
+                    val baseline = current.matched?.routeMode ?: defaultMode
+                    override = command.mode?.takeUnless { it == baseline }
+                    revision++
+                }
             }
-            is WifiModeCommand.SetRule -> return setRule(command)
+            is WifiModeCommand.SetDefault -> {
+                if (command.mode != override || identity.name != null) return Result.Failed
+                writeDefault(command.mode)
+            }
+            is WifiModeCommand.SetRule -> return setRule(command, current)
         }
         return Result.Applied
     }
 
-    private fun setRule(command: WifiModeCommand.SetRule): Result {
-        val (ssid, mode, dns, target) = command
+    private fun writeDefault(mode: RouteMode?) {
+        saveDefault(mode)
+        revision++
+        if (override == mode && config.find(identity.name) == null) override = null
+    }
+
+    private fun setRule(command: WifiModeCommand.SetRule, current: WifiModeState): Result {
+        val (_, ssid, mode, dns) = command
         if (!WifiModeRule.validName(ssid)) return Result.InvalidName
         val previous = config.find(ssid)
-        if (target != null) {
-            if (target != generation || !config.enabled || !identity.isWifi || identity.name != ssid) return Result.Failed
-            // A stop or a subsequent pick may have cleared or replaced the displayed choice.
-            if (mode == null || (previous != null && mode != override)) return Result.Failed
+        if (command.rememberCurrent) {
+            if (!enabled || !current.canSelect || !identity.isWifi ||
+                identity.name != ssid || mode != current.mode) return Result.Failed
+            if (dns != null && (api < 29 || mode != RouteMode.Direct)) return Result.Failed
         }
         // Recheck the editor's intent in the writer, even if two screens were open.
         if (command.create && previous != null) return Result.Duplicate
@@ -78,14 +104,16 @@ internal class WifiModeController(
             val next = WifiModeRule(ssid, mode.wire, dns ?: previous?.dns ?: "profile")
             if (previous == null) config.rules + next else config.rules.map { if (it.ssid == ssid) next else it }
         }
-        update(config.copy(rules = rules))
-        if (identity.name == ssid) clearOverride()
+        if (rules != config.rules) {
+            update(config.copy(rules = rules))
+            if (identity.name == ssid) override = null
+        }
         return Result.Applied
     }
 
     private fun update(next: WifiModeConfig) {
-        if (next == config) return
         saveConfig(next)
         config = next
+        revision++
     }
 }

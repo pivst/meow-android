@@ -46,12 +46,15 @@ internal class WifiModesRuntime(
     private val refreshPending = AtomicBoolean()
     // The service is the sole writer. Only advance cached state after a successful write.
     private var savedDefault = RouteModeStore.default.load()
-    private val controller = WifiModeController(WifiModeStore.default.load(), WifiModeStore.default::save) {
+    private val controller = WifiModeController(
+        WifiModeStore.default.load(), WifiModeStore.default::save, Build.VERSION.SDK_INT,
+        initialRevision = android.os.SystemClock.elapsedRealtimeNanos(),
+    ) {
         RouteModeStore.default.save(it)
         savedDefault = it
     }
     private var access = WifiIdentity.access(context)
-    private var readingName = controller.config.enabled && access == WifiIdentity.Access.Ready
+    private var readingName = controller.enabled && access == WifiIdentity.Access.Ready
     private var session: Session? = null
     private var applied: RouteMode? = null
     private var physical: PhysicalNetworkSnapshot? = null
@@ -128,13 +131,13 @@ internal class WifiModesRuntime(
 
     suspend fun detach(id: Long) {
         submit(Unit) {
-            if (session?.id == id) {
-                MeowCore.nativeSetWifiMode(id, "", 0L, "")
-                session = null
-                applied = null
-                controller.clearOverride()
-                reconcile()
-            }
+            // A cancelled start can stop before attach. Never detach a newer session.
+            if (session != null && session?.id != id) return@submit
+            if (session != null) MeowCore.nativeSetWifiMode(id, "", 0L, "")
+            session = null
+            applied = null
+            controller.stop()
+            reconcile()
         }
     }
 
@@ -152,9 +155,9 @@ internal class WifiModesRuntime(
     suspend fun command(command: WifiModeCommand): WifiModeCommand.Result =
         submit(WifiModeCommand.Result.Failed) {
             // Recheck access before a network-specific write. Apply the result only once.
-            if (command is WifiModeCommand.Select || command is WifiModeCommand.SetRule) syncIdentity()
+            syncIdentity()
             val result = try {
-                controller.execute(command)
+                controller.execute(command, defaultMode())
             } catch (_: IOException) {
                 WifiModeCommand.Result.Failed
             }
@@ -175,13 +178,16 @@ internal class WifiModesRuntime(
 
     private fun syncIdentity() {
         access = WifiIdentity.access(context)
-        val allowed = controller.config.enabled && access == WifiIdentity.Access.Ready
+        val allowed = controller.enabled && access == WifiIdentity.Access.Ready
         if (allowed != readingName) {
             readingName = allowed
             latestIdentity = latestIdentity.copy(name = null)
             monitor.refreshIdentity(allowed)
         }
-        controller.network(if (allowed) latestIdentity else latestIdentity.copy(name = null), physical?.generation ?: 0L)
+        controller.network(
+            if (allowed) latestIdentity else latestIdentity.copy(name = null),
+            physical?.takeIf { it.network != null }?.generation,
+        )
     }
 
     private fun reconcile(): WifiModeState {

@@ -20,7 +20,6 @@ import io.github.madeye.meow.preference.BuiltinDnsPreference
 import io.github.madeye.meow.preference.CaptivePortalPreference
 import io.github.madeye.meow.preference.ExitIpPreference
 import io.github.madeye.meow.preference.Ipv6Preference
-import io.github.madeye.meow.preference.RouteModeStore
 import io.github.madeye.meow.preference.ThemeModePreference
 import io.github.madeye.meow.repo.ConfigValidator
 import io.github.madeye.meow.repo.InstalledAppsRepository
@@ -95,7 +94,6 @@ object AppGraph {
     val configValidator: ConfigValidator by lazy { ConfigValidator() }
     val analytics: Analytics by lazy { Analytics(appContext) }
     val appVersions: AppVersions by lazy { AppVersions(appContext) }
-    val routeModes: RouteModeStore get() = RouteModeStore.default
     val configReloader: ConfigReloader get() = ConfigReloader.default
 
     /** Settings flips it; Home's exit-IP card follows. */
@@ -160,7 +158,7 @@ object AppGraph {
         override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
             when (modelClass) {
                 HomeViewModel::class.java ->
-                    HomeViewModel(vpn, profiles, analytics, routeModes, routeChanges)
+                    HomeViewModel(vpn, profiles, analytics, routeChanges)
 
                 ExitIpViewModel::class.java -> ExitIpViewModel(
                     lookup = exitIpLookup::lookup,

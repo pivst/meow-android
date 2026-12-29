@@ -150,9 +150,12 @@ internal fun rememberWifiPermission(refresh: () -> Unit): WifiPermissionActions 
             if (preferences.getBoolean("disclosure_seen", false)) proceed(ready) else disclose(ready)
         },
         fix = {
-            if (WifiIdentity.access(context) == WifiIdentity.Access.LocationOff ||
-                preferences.getBoolean("disclosure_seen", false)) proceed(refresh)
-            else disclose(refresh)
+            when (WifiIdentity.access(context)) {
+                // Access is already granted but Android hasn't supplied a name.
+                WifiIdentity.Access.Ready -> openSettings(Settings.ACTION_WIFI_SETTINGS)
+                WifiIdentity.Access.LocationOff -> proceed(refresh)
+                else -> if (preferences.getBoolean("disclosure_seen", false)) proceed(refresh) else disclose(refresh)
+            }
         },
     )
 }

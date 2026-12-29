@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import io.github.madeye.meow.R
 import io.github.madeye.meow.api.RouteMode
 import io.github.madeye.meow.bg.BaseService
+import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.traffic.TrafficGroup
 import io.github.madeye.meow.traffic.TrafficRow
 import io.github.madeye.meow.ui.components.GlassCard
@@ -79,7 +80,7 @@ fun HomeScreen(
     onOpenTrafficRow: (TrafficGroup, TrafficRow) -> Unit,
     modifier: Modifier = Modifier,
     onNetworks: () -> Unit = {},
-    onRememberWifi: () -> Unit = {},
+    onWifiAction: (WifiModeCommand) -> Unit = {},
     onFixWifi: () -> Unit = {},
 ) {
     val offlineHint = stringResource(R.string.settings_engine_offline)
@@ -98,7 +99,7 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            StatusCard(state, onToggle, onSelectRouteMode, onNetworks, onRememberWifi, onFixWifi)
+            StatusCard(state, onToggle, onSelectRouteMode, onNetworks, onWifiAction, onFixWifi)
         }
 
         // The switch stays disabled until a profile is selected, and the list
@@ -160,7 +161,7 @@ internal fun StatusCard(
     onToggle: (Boolean) -> Unit,
     onSelectRouteMode: (RouteMode) -> Unit,
     onNetworks: () -> Unit,
-    onRememberWifi: () -> Unit,
+    onWifiAction: (WifiModeCommand) -> Unit,
     onFixWifi: () -> Unit,
 ) {
     val colors = MaterialTheme.meow
@@ -229,15 +230,15 @@ internal fun StatusCard(
         }
         HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 14.dp))
         RouteModePicker(
-            mode = state.routeMode,
+            mode = state.wifiMode?.mode,
             // Usable while disconnected too: the pick applies on the next connect.
-            enabled = !state.isBusy,
+            enabled = state.canSelectMode,
             remembered = state.wifiMode?.let {
-                it.config.enabled && it.remembered != null && it.overrideMode == null && it.modeApplied
+                it.matched != null && it.overrideMode == null && it.modeApplied
             } == true,
             onSelect = onSelectRouteMode,
         )
-        state.wifiMode?.let { WifiHomeContext(it, onNetworks, onRememberWifi, onFixWifi) }
+        state.wifiMode?.let { WifiHomeContext(it, onNetworks, onWifiAction, onFixWifi) }
     }
 }
 
@@ -268,7 +269,7 @@ private fun NoProfileCard(onAdd: () -> Unit) {
 }
 
 @Composable
-private fun RouteModePicker(mode: RouteMode, enabled: Boolean, remembered: Boolean, onSelect: (RouteMode) -> Unit) {
+private fun RouteModePicker(mode: RouteMode?, enabled: Boolean, remembered: Boolean, onSelect: (RouteMode) -> Unit) {
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(

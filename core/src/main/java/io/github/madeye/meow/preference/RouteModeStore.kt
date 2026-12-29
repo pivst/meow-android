@@ -6,9 +6,8 @@ import java.io.File
 import java.io.IOException
 
 /**
- * The route mode the user picked on Home, replayed into every engine start so
- * it survives reconnects and `:vpn` restarts. `null` until the user picks one,
- * meaning "follow the profile's `mode:`".
+ * The saved default, replayed into every engine start. Null follows the
+ * profile's mode. Temporary Home picks never enter this store.
  *
  * The service writes it. Both processes can read a complete snapshot.
  */

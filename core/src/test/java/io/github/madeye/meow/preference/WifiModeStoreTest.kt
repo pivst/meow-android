@@ -1,6 +1,8 @@
 package io.github.madeye.meow.preference
 
 import io.github.madeye.meow.api.RouteMode
+import io.github.madeye.meow.bg.WifiIdentity
+import io.github.madeye.meow.bg.WifiModeController
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -9,7 +11,7 @@ import org.junit.rules.TemporaryFolder
 class WifiModeStoreTest {
     @Test fun wifiDnsRequiresSupportedApiAndCurrentDirectMatch() {
         val config = WifiModeConfig(true, listOf(WifiModeRule("Home", "direct", "wifi")))
-        val state = WifiModeState(config = config, wifi = true, ssid = "Home", mode = RouteMode.Direct)
+        val state = WifiModeState(config = config, generation = 1, wifi = true, ssid = "Home", mode = RouteMode.Direct)
         assertEquals(41L, state.dnsHandle(29, 41))
         assertEquals(0L, state.dnsHandle(28, 41))
         assertEquals(0L, state.copy(ssid = null).dnsHandle(29, 41))
@@ -108,5 +110,25 @@ class WifiModeStoreTest {
         assertFalse(WifiModeRule.validName("<unknown ssid>"))
         assertFalse(WifiModeRule.validName(""))
         assertFalse(WifiModeRule.validName("\uD800"))
+    }
+
+    @Test fun temporaryPicksAndSnapshotRevisionsNeverReachEitherStore() {
+        val file = folder.newFile("wifi_modes.json")
+        val rules = """{"enabled":true,"rules":[{"ssid":"A","mode":"direct","dns":"wifi"}]}"""
+        file.writeText(rules)
+        val route = folder.newFile("route_mode").apply { writeText("rule") }
+        val modes = WifiModeStore(file)
+        val defaults = RouteModeStore(route)
+        val controller = WifiModeController(modes.load(), modes::save, 29, 123, defaults::save)
+        controller.network(WifiIdentity(true, null), 1)
+        controller.execute(controller.state(RouteMode.Rule).select(RouteMode.Direct), RouteMode.Rule)
+        val shown = controller.state(RouteMode.Rule)
+        assertEquals(RouteMode.Direct, shown.overrideMode)
+        assertEquals(0L, shown.dnsHandle(29, 42))
+        assertEquals("rule", route.readText())
+        assertEquals(rules, file.readText())
+        controller.execute(shown.setAsDefault(), RouteMode.Rule)
+        assertEquals("direct", route.readText())
+        assertEquals(rules, file.readText())
     }
 }

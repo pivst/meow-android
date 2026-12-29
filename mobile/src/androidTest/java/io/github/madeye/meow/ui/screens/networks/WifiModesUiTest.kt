@@ -1,8 +1,12 @@
 package io.github.madeye.meow.ui.screens.networks
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -14,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.madeye.meow.R
 import io.github.madeye.meow.api.RouteMode
@@ -35,19 +40,19 @@ class WifiModesUiTest {
     private val rule = WifiModeRule("HomeNet", "direct")
     private val connected = WifiModeState(
         config = WifiModeConfig(true, listOf(rule)),
-        wifi = true, ssid = rule.ssid, mode = RouteMode.Direct,
+        wifi = true, ssid = rule.ssid, mode = RouteMode.Direct, generation = 1, revision = 7,
     )
 
     private fun home(
         state: WifiModeState,
         select: (RouteMode) -> Unit = {},
         networks: () -> Unit = {},
-        remember: () -> Unit = {},
+        action: (WifiModeCommand) -> Unit = {},
         fix: () -> Unit = {},
     ) {
         compose.setContent {
             MeowTheme {
-                StatusCard(HomeUiState(routeMode = state.mode, wifiMode = state), {}, select, networks, remember, fix)
+                StatusCard(HomeUiState(wifiMode = state), {}, select, networks, action, fix)
             }
         }
     }
@@ -66,25 +71,25 @@ class WifiModesUiTest {
         }
     }
 
-    @Test fun overrideShowsTemporaryAndRememberedModesAndOffersRemember() {
+    @Test fun overrideOffersResetAndRemember() {
         var remembered = false
-        home(connected.copy(mode = RouteMode.Rule, overrideMode = RouteMode.Rule), remember = { remembered = true })
+        home(connected.copy(mode = RouteMode.Rule, overrideMode = RouteMode.Rule), action = { remembered = it is WifiModeCommand.SetRule })
         compose.onNodeWithTag("route_mode_rule").assertIsSelected()
-        compose.onNodeWithText(text(R.string.wifi_for_now, text(R.string.route_mode_rule), "HomeNet")).assertExists()
-        compose.onNodeWithText(text(R.string.wifi_when_rejoin, text(R.string.route_mode_direct))).assertExists()
+        compose.onNodeWithText(text(R.string.wifi_for_now, text(R.string.route_mode_rule))).assertExists()
+        compose.onNodeWithTag("wifi_reset").assertIsEnabled().assertContentDescriptionEquals(text(R.string.wifi_reset_label))
         compose.onNodeWithText(text(R.string.wifi_remember)).performClick()
         compose.runOnIdle { assertTrue(remembered) }
     }
 
     @Test fun newNetworkShowsDefaultAndOffersExplicitRemember() {
         var remembered = false
-        home(connected.copy(ssid = "Café Lumen", mode = RouteMode.Rule), remember = { remembered = true })
+        home(connected.copy(ssid = "Café Lumen", mode = RouteMode.Rule), action = { remembered = it is WifiModeCommand.SetRule })
         compose.onNodeWithText(text(R.string.wifi_using_default, "Café Lumen", text(R.string.route_mode_rule))).assertExists()
         compose.onNodeWithText(text(R.string.wifi_remember)).performClick()
         compose.runOnIdle { assertTrue(remembered) }
     }
 
-    @Test fun locationUnavailableOffersFixAndLeavesDefaultPickerEnabled() {
+    @Test fun locationUnavailableOffersFixAndLeavesTemporaryPickerEnabled() {
         var fixed = false
         home(connected.copy(ssid = null, mode = RouteMode.Rule, access = WifiIdentity.Access.LocationOff), fix = { fixed = true })
         compose.onNodeWithText(text(R.string.wifi_location_off)).assertExists()
@@ -92,6 +97,129 @@ class WifiModesUiTest {
         compose.onNodeWithTag("route_mode_global").assertIsEnabled()
         compose.onNodeWithText(text(R.string.wifi_fix)).performClick()
         compose.runOnIdle { assertTrue(fixed) }
+    }
+
+    @Test fun pendingDisablesPickerAndHidesActions() {
+        home(connected.copy(generation = null, ssid = null, wifi = false, mode = RouteMode.Rule))
+        compose.onNodeWithTag("route_mode_direct").assertIsNotEnabled()
+        compose.onNodeWithTag("wifi_home_context").assertDoesNotExist()
+    }
+
+    @Test fun mobileShowsDefaultWithoutActions() {
+        home(connected.copy(ssid = null, wifi = false, defaultMode = RouteMode.Direct))
+        compose.onNodeWithText(text(R.string.wifi_using_default, text(R.string.wifi_mobile),
+            text(R.string.route_mode_direct))).assertExists()
+        compose.onNodeWithTag("wifi_remember").assertDoesNotExist()
+        compose.onNodeWithTag("wifi_set_default").assertDoesNotExist()
+    }
+
+    @Test fun directOnUnnamedWifiNeedsConfirmationAndCanReset() {
+        val shown = connected.copy(ssid = null, overrideMode = RouteMode.Direct)
+        val commands = mutableListOf<WifiModeCommand>()
+        home(shown, action = { commands.add(it) })
+        compose.onNodeWithTag("wifi_remember").assertDoesNotExist()
+        compose.onNodeWithTag("wifi_reset").performClick()
+        compose.runOnIdle { assertEquals(listOf(shown.select(null)), commands) }
+        compose.onNodeWithTag("wifi_set_default").performClick()
+        compose.onNodeWithText(text(R.string.wifi_default_direct_warning)).assertExists()
+        compose.onNodeWithText(text(R.string.common_cancel)).performClick()
+        compose.runOnIdle { assertEquals(1, commands.size) }
+        compose.onNodeWithTag("wifi_set_default").performClick()
+        compose.runOnIdle { assertEquals(1, commands.size) }
+        compose.onNodeWithTag("wifi_confirm_default").performClick()
+        compose.runOnIdle { assertEquals(listOf(shown.select(null), shown.setAsDefault()), commands) }
+    }
+
+    @Test fun globalOnMobileCanBecomeDefaultWithoutConfirmation() {
+        val shown = connected.copy(ssid = null, wifi = false, mode = RouteMode.Global, overrideMode = RouteMode.Global)
+        var command: WifiModeCommand? = null
+        home(shown, action = { command = it })
+        compose.onNodeWithTag("wifi_set_default").performClick()
+        compose.runOnIdle { assertEquals(shown.setAsDefault(), command) }
+    }
+
+    @SdkSuppress(minSdkVersion = 29)
+    @Test fun directRememberDefaultsToWifiDnsAndCanOptOut() {
+        val shown = connected.copy(ssid = "Cafe", overrideMode = RouteMode.Direct)
+        var command: WifiModeCommand? = null
+        home(shown, action = { command = it })
+        compose.onNodeWithTag("wifi_remember").performClick()
+        compose.onNodeWithText(text(R.string.wifi_direct_here, "Cafe")).assertExists()
+        compose.onNodeWithText(text(R.string.wifi_dns_notice)).assertExists()
+        compose.onNodeWithTag("wifi_dns_switch").assertIsOn().performClick()
+        compose.runOnIdle { assertNull(command) }
+        compose.onNodeWithTag("wifi_confirm_remember").performClick()
+        compose.runOnIdle { assertEquals(shown.remember("profile"), command) }
+    }
+
+    @SdkSuppress(minSdkVersion = 29)
+    @Test fun directRememberUsesExistingProfileDnsChoice() {
+        val shown = connected.copy(config = WifiModeConfig(true, listOf(rule.copy(mode = "rule"))),
+            overrideMode = RouteMode.Direct)
+        home(shown)
+        compose.onNodeWithTag("wifi_remember").performClick()
+        compose.onNodeWithTag("wifi_dns_switch").assertIsOff()
+    }
+
+    @SdkSuppress(minSdkVersion = 28, maxSdkVersion = 28)
+    @Test fun pieRemembersDirectWithoutDnsSwitch() {
+        val shown = connected.copy(ssid = "Cafe", overrideMode = RouteMode.Direct)
+        var command: WifiModeCommand? = null
+        home(shown, action = { command = it })
+        compose.onNodeWithTag("wifi_remember").performClick()
+        compose.onNodeWithTag("wifi_dns_switch").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(shown.remember(), command) }
+    }
+
+    @SdkSuppress(minSdkVersion = 29)
+    @Test fun connectedDirectUsesTheSameSheetButAddingByNameDefaultsToProfileDns() {
+        val shown = connected.copy(ssid = "Cafe", defaultMode = RouteMode.Direct)
+        var command: WifiModeCommand? = null
+        compose.setContent {
+            MeowTheme {
+                NetworksScreen(shown, PaddingValues(), onRemember = { command = it }) {
+                    WifiModeCommand.Result.Applied
+                }
+            }
+        }
+        compose.onNodeWithTag("wifi_remember").performClick()
+        compose.onNodeWithTag("wifi_dns_switch").assertIsOn()
+        compose.onNodeWithTag("wifi_confirm_remember").performClick()
+        compose.runOnIdle { assertEquals(shown.remember("wifi"), command) }
+        compose.onNodeWithTag("wifi_networks").performScrollToNode(hasText(text(R.string.wifi_add)))
+        compose.onNodeWithText(text(R.string.wifi_add)).performClick()
+        compose.onNodeWithTag("wifi_dns_switch").assertIsOff()
+    }
+
+    @Test fun directDefaultStaysVisibleOnNetworks() {
+        compose.setContent {
+            MeowTheme {
+                NetworksScreen(connected.copy(defaultMode = RouteMode.Direct), PaddingValues(), onRemember = {}) {
+                    WifiModeCommand.Result.Applied
+                }
+            }
+        }
+        val warning = text(R.string.wifi_default_direct_warning)
+        compose.onNodeWithTag("wifi_networks").performScrollToNode(hasText(warning))
+        compose.onNodeWithText(warning).assertExists()
+    }
+
+    @Test fun networksConfirmsDirectAndExplainsItsScope() {
+        var command: WifiModeCommand? = null
+        compose.setContent {
+            MeowTheme {
+                NetworksScreen(connected.copy(followsProfile = false), PaddingValues(), onRemember = {}) {
+                    command = it
+                    WifiModeCommand.Result.Applied
+                }
+            }
+        }
+        compose.onNodeWithTag("wifi_networks").performScrollToNode(hasTestTag("route_mode_direct"))
+        compose.onNodeWithTag("route_mode_direct").performClick()
+        compose.onNodeWithText(text(R.string.wifi_default_direct_warning)).assertExists()
+        compose.runOnIdle { assertNull(command) }
+        compose.onNodeWithTag("wifi_confirm_default").performClick()
+        compose.runOnIdle { assertEquals(WifiModeCommand.Configure(connected.target, RouteMode.Direct), command) }
     }
 
     @Test fun networksShowsConnectedOnceAndGroupsOtherRulesAndEditSheetCanForget() {
@@ -127,7 +255,7 @@ class WifiModesUiTest {
         compose.onNodeWithText(text(R.string.wifi_mode_label)).assertExists()
         compose.onNodeWithText(text(R.string.wifi_forget)).performClick()
         compose.runOnIdle {
-            assertEquals(WifiModeCommand.SetRule("HomeNet", null), command)
+            assertEquals(WifiModeCommand.SetRule(networks.target, "HomeNet", null), command)
         }
     }
 

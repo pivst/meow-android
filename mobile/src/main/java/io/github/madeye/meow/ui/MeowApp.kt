@@ -447,7 +447,7 @@ private fun HomeRoute(
     val askForNotifications = rememberNotificationPermissionRequest()
     val scope = rememberCoroutineScope()
     val startRefused = stringResource(R.string.home_start_refused)
-    val wifi = state.wifiMode
+    val shown = state
     val actionFailed = stringResource(R.string.wifi_action_failed)
     val permission = rememberWifiPermission {
         scope.launch { sendWifiCommand(WifiModeCommand.Refresh) }
@@ -504,27 +504,28 @@ private fun HomeRoute(
         },
     ) { padding ->
         HomeScreen(
-            state = state,
+            state = shown,
             contentPadding = padding,
             onToggle = { checked ->
                 if (checked) connect() else viewModel.onDisconnect(context)
             },
             onSelectRouteMode = { mode ->
                 scope.launch {
-                    if (viewModel.selectRouteMode(mode, wifi) == WifiModeCommand.Result.Failed) {
+                    if (viewModel.selectRouteMode(mode, shown) == WifiModeCommand.Result.Failed) {
                         snackbarHost.showSnackbar(actionFailed)
                     }
                 }
             },
             onNetworks = onNetworks,
-            onRememberWifi = {
-                permission.remember {
-                    if (wifi?.ssid != null) scope.launch {
-                        if (sendWifiCommand(wifi.remember()) != WifiModeCommand.Result.Applied) {
+            onWifiAction = { command ->
+                val submit: () -> Unit = {
+                    scope.launch {
+                        if (sendWifiCommand(command) != WifiModeCommand.Result.Applied) {
                             snackbarHost.showSnackbar(actionFailed)
                         }
                     }
                 }
+                if (command is WifiModeCommand.SetRule) permission.remember(submit) else submit()
             },
             onFixWifi = permission.fix,
             exitIp = exitIpState,
@@ -910,15 +911,14 @@ private fun NetworksRoute(onBack: () -> Unit) {
             NetworksScreen(
                 state = snapshot,
                 padding = padding,
-                onRemember = {
+                onRemember = { command ->
                     permission.remember {
-                        if (snapshot.ssid != null) {
-                            scope.launch {
-                                if (sendWifiCommand(snapshot.remember()) != WifiModeCommand.Result.Applied) snackbarHost.showSnackbar(actionFailed)
-                            }
+                        scope.launch {
+                            if (sendWifiCommand(command) != WifiModeCommand.Result.Applied) snackbarHost.showSnackbar(actionFailed)
                         }
                     }
                 },
+                onFix = permission.fix,
                 onCommand = ::sendWifiCommand,
             )
         }

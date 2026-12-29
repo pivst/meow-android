@@ -6,22 +6,16 @@ import androidx.lifecycle.viewModelScope
 import io.github.madeye.meow.analytics.Analytics
 import io.github.madeye.meow.api.RouteMode
 import io.github.madeye.meow.bg.BaseService
-import io.github.madeye.meow.preference.RouteModeStore
 import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.preference.WifiModeState
 import io.github.madeye.meow.repo.ProfileRepository
 import io.github.madeye.meow.vpn.VpnStateRepository
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -35,9 +29,10 @@ data class HomeUiState(
     val hasProfile: Boolean = false,
     /** False until Room's first answer, so launch doesn't flash the no-profile prompt. */
     val profileLoaded: Boolean = false,
-    val routeMode: RouteMode = RouteMode.Rule,
     val wifiMode: WifiModeState? = null,
 ) {
+    val canSelectMode get() = !isBusy && wifiMode?.canSelect == true
+
     val isConnected: Boolean get() = state == BaseService.State.Connected
 
     /** Route-mode changes wait for transitions; an in-progress connect can be cancelled. */
@@ -49,41 +44,26 @@ class HomeViewModel(
     private val vpn: VpnStateRepository,
     private val profiles: ProfileRepository,
     private val analytics: Analytics,
-    private val routeModes: RouteModeStore,
     private val routeChanges: RouteChanges,
 ) : ViewModel() {
 
-    /** The user's persisted pick; `null` until they make one. */
-    private val savedMode = MutableStateFlow<RouteMode?>(null)
-
     private val modeSwitch = Mutex()
-
-    /** Respect the saved pick or profile before the service publishes its snapshot. */
-    private val routeMode: Flow<RouteMode> = combine(
-        savedMode,
-        profiles.observeSelected().map { it?.yamlContent }.distinctUntilChanged(),
-    ) { saved, yaml -> saved ?: yaml?.let(RouteMode::configured) ?: RouteMode.Rule }
 
     val uiState: StateFlow<HomeUiState> = combine(
         vpn.state,
         profiles.observeSelected(),
-        routeMode,
         vpn.wifiModes,
-    ) { state, profile, fallback, wifi ->
+    ) { state, profile, wifi ->
         HomeUiState(
             state = state,
             profileName = profile?.name.orEmpty(),
             hasProfile = profile != null,
             profileLoaded = true,
-            routeMode = wifi?.mode ?: fallback,
             wifiMode = wifi,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState())
 
     init {
-        viewModelScope.launch {
-            savedMode.value = withContext(Dispatchers.IO) { routeModes.load() }
-        }
         viewModelScope.launch {
             profiles.observeSelected().map { it?.yamlContent }.distinctUntilChanged().collect {
                 withContext(Dispatchers.IO) {
@@ -110,13 +90,23 @@ class HomeViewModel(
         vpn.requestStop(context)
     }
 
-    suspend fun selectRouteMode(mode: RouteMode, snapshot: WifiModeState?): WifiModeCommand.Result = modeSwitch.withLock {
-        val current = snapshot ?: withTimeoutOrNull(2_000) { vpn.wifiModes.filterNotNull().first() }
-            ?: return@withLock WifiModeCommand.Result.Failed
-        val result = withContext(Dispatchers.IO) {
-            vpn.wifiModeCommand(current.select(mode))
+    suspend fun selectRouteMode(mode: RouteMode, shown: HomeUiState): WifiModeCommand.Result {
+        val result = sendSelection(shown, mode) { command ->
+            modeSwitch.withLock { withContext(Dispatchers.IO) { vpn.wifiModeCommand(command) } }
         }
         if (result == WifiModeCommand.Result.Applied) analytics.routeModeSelect(mode.wire)
-        result
+        return result
+    }
+
+    internal companion object {
+        suspend fun sendSelection(
+            shown: HomeUiState,
+            mode: RouteMode,
+            send: suspend (WifiModeCommand.Select) -> WifiModeCommand.Result,
+        ): WifiModeCommand.Result {
+            // Never wait for a newer snapshot to supply a target for an earlier tap.
+            if (!shown.canSelectMode) return WifiModeCommand.Result.Failed
+            return send(requireNotNull(shown.wifiMode).select(mode))
+        }
     }
 }
