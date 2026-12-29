@@ -268,3 +268,105 @@ fn pin_every_attempt() {
         ]
     );
 }
+
+thread_local! {
+    static STEP: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn checkpoint() {
+    STEP.with_borrow(|step| {
+        if let Some(step) = step {
+            step();
+        }
+    });
+}
+
+#[test]
+fn handover_blocks_dials_and_retires_pool_users_before_unpin() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    let _serial = SERIAL.lock();
+    let _running = start("rules: ['MATCH,DIRECT']", DnsUpstreams::Builtin, "handover");
+    let session = id();
+    let tunnel = engine::tunnel().unwrap();
+    assert!(enter(session, 0));
+    let inner = tunnel.inner();
+    let track = || {
+        inner
+            .tcp_admission()
+            .track(
+                Default::default(),
+                "MATCH".into(),
+                "".into(),
+                Default::default(),
+            )
+            .unwrap()
+    };
+    let dial = || {
+        let mut handle = 0;
+        protect::protect_and_bind(
+            1,
+            |_| Ok(()),
+            |network, _| {
+                handle = network;
+                Ok(())
+            },
+        )
+        .map(|_| handle)
+        .ok()
+    };
+    let existing = track();
+    assert_eq!(dial(), Some(41));
+    let pending = inner.tcp_admission();
+    let udp = inner.udp_flush_watch();
+    let (pause, paused) = sync_channel(0);
+    let (resume, resumed) = sync_channel(0);
+    let wait = Duration::from_secs(10);
+    let leaving = std::thread::spawn(move || {
+        STEP.with_borrow_mut(|step| {
+            *step = Some(Box::new(move || {
+                pause.send(()).unwrap();
+                resumed.recv_timeout(wait).unwrap();
+            }))
+        });
+        leave_wifi(session, Rule, true)
+    });
+    // A user of an existing session gets no fresh socket protection call.
+    paused.recv_timeout(wait).unwrap();
+    let pool_user = track();
+    let before_reset = dial();
+    resume.send(()).unwrap();
+    paused.recv_timeout(wait).unwrap();
+    let after_reset = track();
+    let refill = dial();
+    let early_flush = udp.is_flushed();
+    resume.send(()).unwrap();
+    paused.recv_timeout(wait).unwrap();
+    let before_unpin = dial();
+    let next_udp = inner.udp_flush_watch();
+    resume.send(()).unwrap();
+    assert_eq!(leaving.join().unwrap(), 1);
+
+    let live = tunnel.statistics().active_connection_count();
+    assert_eq!(
+        (live, before_reset, refill, before_unpin),
+        (0, None, None, None)
+    );
+    for guard in [existing, pool_user, after_reset] {
+        assert_eq!(
+            get_runtime().block_on(guard.run_until_closed(async {})),
+            None
+        );
+    }
+    assert!(pending
+        .track(
+            Default::default(),
+            "MATCH".into(),
+            "".into(),
+            Default::default()
+        )
+        .is_none());
+    assert!(!early_flush && udp.is_flushed() && !next_udp.is_flushed());
+    assert_eq!(tunnel.mode(), Rule);
+    assert_eq!(dial(), Some(0));
+}

@@ -60,16 +60,18 @@ fn record(network: &str, flush: OutboundFlush) {
         .record();
 }
 
-// Called synchronously before admitting the next network. AlreadyCancelled
-// would still flush UDP a second time, so only reset pools after mode retirement.
-pub(super) fn handover(state: &crate::EngineState, retired: Option<(usize, usize)>) {
+// As in flush_for_outbound_interface_change, invalidate sessions before
+// retiring their users. Mode retirement itself flushes UDP exactly once.
+pub(super) fn handover(state: &crate::EngineState, mode: Option<meow_common::TunnelMode>) {
     let members: Vec<_> = state
         .proxy_providers
         .iter()
         .flat_map(|p| p.value().proxies())
         .collect();
     let tunnel = &state.tunnel;
-    let flush = if let Some((tcp, udp)) = retired {
+    #[cfg(test)]
+    crate::wifi_tests::checkpoint();
+    let flush = if let Some(mode) = mode {
         let adapters = meow_common::reset_sessions_reachable(
             tunnel
                 .route_snapshot()
@@ -80,6 +82,9 @@ pub(super) fn handover(state: &crate::EngineState, retired: Option<(usize, usize
         );
         let dns = tunnel.resolver().reset_connections();
         meow_dns::reset_pooled_connections();
+        #[cfg(test)]
+        crate::wifi_tests::checkpoint();
+        let (tcp, udp) = tunnel.set_mode_and_retire_flows(mode);
         OutboundFlush {
             tcp,
             udp,

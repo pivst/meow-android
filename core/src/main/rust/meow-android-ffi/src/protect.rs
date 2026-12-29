@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // One protector serves the running engine. Never take ENGINE from a dial.
+pub(super) const BLOCKED: u64 = u64::MAX;
 pub(super) static PIN: AtomicU64 = AtomicU64::new(0);
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -20,6 +21,9 @@ pub(super) fn protect_and_bind(
     bind: impl FnOnce(u64, i32) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let network = PIN.load(Ordering::Acquire);
+    if network == BLOCKED {
+        return Err(std::io::Error::other("leaving pinned network"));
+    }
     protect(fd)?;
     if network != 0 {
         bind(network, fd)?;

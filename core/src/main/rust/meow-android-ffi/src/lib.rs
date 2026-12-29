@@ -708,10 +708,16 @@ impl EngineState {
         self.session_id == session && *self.observation.borrow() == observed
     }
 
-    fn publish_mode(&self, mode: TunnelMode, force: bool) -> Option<(usize, usize)> {
+    fn publish_mode(&self, mode: TunnelMode, force: bool, moved: bool) -> bool {
         let mut raw = self.raw_config.write();
         raw.mode = Some(mode.to_string());
-        (force || self.tunnel.mode() != mode).then(|| self.tunnel.set_mode_and_retire_flows(mode))
+        let retire = force || self.tunnel.mode() != mode;
+        if moved {
+            outbound::handover(self, retire.then_some(mode));
+        } else if retire {
+            self.tunnel.set_mode_and_retire_flows(mode);
+        }
+        retire
     }
 }
 
@@ -728,13 +734,18 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     let lane = meow_api::routes::CONFIG_MUTATION.try_lock();
     state.force_repair |= lane.is_err();
     state.observation.send_modify(|n| *n += 1);
+    // Do not let new dials refill a reset pool on the old network, or
+    // let a still-Direct flow fall through to an unbound socket.
+    let pinned = protect::PIN.load(Ordering::Acquire) != 0;
+    if pinned {
+        protect::PIN.store(protect::BLOCKED, Ordering::Release);
+    }
     system_dns::install(Some(state), &[], moved);
     let overlay = state.live_dns.wifi_active();
     state.live_dns.set_wifi(&state.tunnel, None);
-    let retired = state.publish_mode(base, overlay || protect::PIN.load(Ordering::Acquire) != 0);
-    if moved {
-        outbound::handover(state, retired);
-    }
+    state.publish_mode(base, overlay || pinned, moved);
+    #[cfg(test)]
+    crate::wifi_tests::checkpoint();
     protect::PIN.store(0, Ordering::Release);
     let stamp = *state.observation.borrow();
     stamp
@@ -793,10 +804,7 @@ fn apply_pinned(
         if pin != 0 {
             protect::PIN.store(pin, Ordering::Release);
         }
-        if state
-            .publish_mode(mode, state.force_repair || changed)
-            .is_some()
-        {
+        if state.publish_mode(mode, state.force_repair || changed, false) {
             // Mode changes also invalidate forced routes without making later
             // observations of this same network stale.
             state.observation.send_modify(|_| {});
