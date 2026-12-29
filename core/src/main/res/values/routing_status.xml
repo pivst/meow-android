@@ -3,7 +3,7 @@
     <string name="routing_global">Global</string>
     <string name="routing_direct">Direct</string>
     <string name="routing_dashboard">Dashboard</string>
-    <string name="routing_engine">Engine</string>
+    <string name="routing_switch_failed">Could not switch</string>
     <string name="routing_temporary">Temporary</string>
     <string name="routing_saved">Wi-Fi rule</string>
     <string name="routing_profile">Profile</string>
@@ -12,5 +12,4 @@
     <string name="routing_dns_active">Wi-Fi DNS active</string>
     <string name="routing_dns_waiting">Waiting for Wi-Fi DNS servers</string>
     <string name="routing_dns_failed">Wi-Fi DNS failed</string>
-    <string name="routing_dns_off">Wi-Fi DNS off</string>
 </resources>

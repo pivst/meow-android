@@ -40,7 +40,7 @@ data class WifiModeState(
             RouteMode.Direct -> R.string.routing_direct
         }
         val source = when {
-            !modeApplied -> R.string.routing_engine
+            !modeApplied -> R.string.routing_switch_failed
             !config.enabled && mode != defaultMode -> R.string.routing_dashboard
             overrideMode != null -> R.string.routing_temporary
             matched != null -> R.string.routing_saved
@@ -51,9 +51,9 @@ data class WifiModeState(
             Dns.Active -> R.string.routing_dns_active
             Dns.Waiting -> R.string.routing_dns_waiting
             Dns.Failed -> R.string.routing_dns_failed
-            Dns.Off -> R.string.routing_dns_off
+            Dns.Off -> null
         }
-        return listOf(applied, source, status).joinToString(" · ", transform = text)
+        return listOfNotNull(applied, source, status).joinToString(" · ", transform = text)
     }
 
     fun pinHandle(handle: Long): Long =

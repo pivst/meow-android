@@ -3,7 +3,7 @@
     <string name="routing_global">全局</string>
     <string name="routing_direct">直连</string>
     <string name="routing_dashboard">仪表盘</string>
-    <string name="routing_engine">引擎当前模式</string>
+    <string name="routing_switch_failed">切换未成功</string>
     <string name="routing_temporary">暂用</string>
     <string name="routing_saved">已记住的网络</string>
     <string name="routing_profile">跟随配置</string>
@@ -12,5 +12,4 @@
     <string name="routing_dns_active">Wi-Fi DNS 已启用</string>
     <string name="routing_dns_waiting">等待 Wi-Fi DNS 服务器</string>
     <string name="routing_dns_failed">Wi-Fi DNS 启用失败</string>
-    <string name="routing_dns_off">Wi-Fi DNS 已关闭</string>
 </resources>

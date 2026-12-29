@@ -4,6 +4,7 @@ import io.github.madeye.meow.api.RouteMode
 import io.github.madeye.meow.api.RouteMode.Direct
 import io.github.madeye.meow.api.RouteMode.Global
 import io.github.madeye.meow.api.RouteMode.Rule
+import io.github.madeye.meow.core.R
 import io.github.madeye.meow.preference.WifiModeCommand
 import io.github.madeye.meow.preference.WifiModeCommand.Configure
 import io.github.madeye.meow.preference.WifiModeCommand.SetRule
@@ -91,6 +92,17 @@ class WifiModeControllerTest {
         assertNotEquals(summary, current(true).routingStatus { it.toString() })
         execute(Configure(state.target, enabled = false))
         assertEquals(Dns.Off, current(true).dns)
+    }
+
+    @Test fun routingStatusOmitsInactiveDnsAndNamesSwitchFailure() {
+        val running = WifiModeState(engineRunning = true)
+        fun WifiModeState.parts() = routingStatus(Int::toString).split(" · ").map(String::toInt)
+        assertEquals(listOf(R.string.routing_rule, R.string.routing_profile), running.parts())
+        assertEquals(listOf(R.string.routing_rule, R.string.routing_switch_failed),
+            running.copy(modeApplied = false).parts())
+        assertEquals(listOf(R.string.routing_global, R.string.routing_dashboard),
+            running.copy(mode = Global).parts())
+        assertEquals(R.string.routing_stopped, running.copy(engineRunning = false).parts().last())
     }
 
     @Test fun unnamedDirectIsTemporaryWithProfileDns() {
