@@ -73,7 +73,12 @@ fn leave_beats_lane_and_fifo() {
             .unwrap();
         assert_eq!(route.adapter.name(), name);
     }
-    assert!(!system_dns::deliver(session, 0, &["192.0.2.53".into()]));
+    assert!(!system_dns::deliver(
+        session,
+        0,
+        &["192.0.2.53".into()],
+        false
+    ));
     release.send(0).unwrap();
     drop(lane);
     assert!(!queued.join().unwrap());
@@ -216,37 +221,32 @@ fn pin_every_attempt() {
         )
     };
     // Default Direct, then a rule at equal mode with no DNS handle (API 28).
-    assert!(apply_pinned(session, 0, Direct, 0, 0, vec![]));
+    assert!(apply_pinned(session, 0, Direct, 0, 0, Vec::new));
     dial(1, "").unwrap();
     let tunnel = engine::tunnel().unwrap();
     let before = tunnel.inner().udp_flush_watch();
-    assert!(apply_pinned(session, 0, Direct, 41, 0, vec![]));
+    assert!(apply_pinned(session, 0, Direct, 41, 0, Vec::new));
     assert!(dial(2, "protect").is_err());
     assert!(dial(3, "bind").is_err());
     assert!(before.is_flushed());
     dial(4, "").unwrap();
     // Waiting for servers. A profile rebuild must not reset the binding.
-    assert!(apply_pinned(session, 0, Direct, 41, 41, vec![]));
+    assert!(apply_pinned(session, 0, Direct, 41, 41, Vec::new));
     live_dns::switch(DnsUpstreams::Builtin).unwrap();
     dial(5, "").unwrap();
-    assert!(apply_pinned(
-        session,
-        0,
-        Direct,
-        41,
-        41,
-        vec!["192.0.2.53:53".parse().unwrap()]
-    ));
+    assert!(apply_pinned(session, 0, Direct, 41, 41, || vec![
+        "192.0.2.53:53".parse().unwrap()
+    ]));
     live_dns::switch(DnsUpstreams::Profile).unwrap();
     dial(6, "").unwrap();
     let pending = tunnel.inner().udp_flush_watch();
     let next = leave_wifi(session, Direct, true);
     assert!(pending.is_flushed());
-    assert!(!apply_pinned(session, 0, Direct, 41, 0, vec![]));
+    assert!(!apply_pinned(session, 0, Direct, 41, 0, Vec::new));
     dial(7, "").unwrap();
-    assert!(apply_pinned(session, next, Direct, 52, 0, vec![]));
+    assert!(apply_pinned(session, next, Direct, 52, 0, Vec::new));
     dial(8, "").unwrap();
-    assert!(apply_pinned(session, next, Rule, 0, 0, vec![]));
+    assert!(apply_pinned(session, next, Rule, 0, 0, Vec::new));
     dial(9, "").unwrap();
     assert_eq!(
         *events.borrow(),

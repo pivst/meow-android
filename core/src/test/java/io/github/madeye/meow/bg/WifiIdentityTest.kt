@@ -6,14 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIdentityTest {
-    @Test fun wifiDnsExcludesTheVpnServerIncludingMappedAddresses() {
-        val vpn = InetAddress.getByName(VpnService.PRIVATE_VLAN4_ROUTER)
-        val mapped = ByteArray(10) + byteArrayOf(-1, -1) + vpn.address
-        assertFalse(usableWifiDnsServer(vpn))
-        assertFalse(usableWifiDnsServer(InetAddress.getByName(VpnService.PRIVATE_VLAN6_ROUTER)))
-        assertFalse(usableWifiDnsServer(Inet6Address.getByAddress(null, mapped, 0)))
-        assertTrue(usableWifiDnsServer(InetAddress.getByName("172.19.0.53")))
-        assertTrue(usableWifiDnsServer(InetAddress.getByName("fe80::53")))
+    @Test fun physical_dns_vectors() {
+        fun mapped(host: String) = Inet6Address.getByAddress(null,
+            ByteArray(10) + byteArrayOf(-1, -1) + InetAddress.getByName(host).address, 0)
+        val link = InetAddress.getByName("fe80::53")
+        val input = listOf(mapped(VpnService.PRIVATE_VLAN4_ROUTER), mapped("192.0.2.1"),
+            InetAddress.getByName("192.0.2.1"), link, Inet6Address.getByAddress(null, link.address, 7))
+        val host = link.hostAddress
+        assertEquals(listOf("192.0.2.1", "$host%7"), filterSystemDnsAddresses(input))
+        assertEquals(listOf("192.0.2.1", "$host%5", "$host%7"), filterSystemDnsAddresses(input) { 5 })
+        assertEquals(listOf("192.0.2.1", "$host%7"), filterSystemDnsAddresses(input) { 7 })
     }
 
     @Test fun onlyPhysicalCallbacksSupportIdentity() {
@@ -92,7 +94,7 @@ class WifiIdentityTest {
         change("a")
         assertEquals(listOf(
             "dns:[first]", "network:a", "dns:[second]", "dns:[third]", "network:b",
-            "network:c", "dns:[]", "network:null", "dns:[]", "network:a",
+            "dns:[third]", "network:c", "dns:[]", "network:null", "dns:[]", "network:a",
         ), events)
     }
 

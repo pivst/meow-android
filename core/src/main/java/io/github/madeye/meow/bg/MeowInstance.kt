@@ -183,7 +183,7 @@ class MeowInstance internal constructor(val profile: ClashProfile, private val w
         if (wifiModes == null) {
             networks = DefaultNetwork(
                 context,
-                onDnsServers = { MeowCore.nativeSetSystemDns(engineSession, 0, it.toTypedArray()) },
+                onDnsServers = { MeowCore.nativeSetSystemDns(engineSession, 0, it.toTypedArray(), true) },
                 onNetwork = ::networkChanged,
             ).also { it.start() }
         } else {

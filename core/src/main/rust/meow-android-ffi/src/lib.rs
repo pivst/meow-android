@@ -728,7 +728,7 @@ fn leave_wifi(session: u64, base: TunnelMode, moved: bool) -> u64 {
     let lane = meow_api::routes::CONFIG_MUTATION.try_lock();
     state.force_repair |= lane.is_err();
     state.observation.send_modify(|n| *n += 1);
-    system_dns::install(Some(state), &[]);
+    system_dns::install(Some(state), &[], moved);
     let overlay = state.live_dns.wifi_active();
     state.live_dns.set_wifi(&state.tunnel, None);
     let retired = state.publish_mode(base, overlay || protect::PIN.load(Ordering::Acquire) != 0);
@@ -765,7 +765,7 @@ fn apply_wifi(
     network: u64,
     servers: Vec<std::net::SocketAddr>,
 ) -> bool {
-    apply_pinned(session, observed, mode, network, network, servers)
+    apply_pinned(session, observed, mode, network, network, move || servers)
 }
 
 fn apply_pinned(
@@ -774,7 +774,7 @@ fn apply_pinned(
     mode: TunnelMode,
     pin: u64,
     network: u64,
-    servers: Vec<std::net::SocketAddr>,
+    servers: impl FnOnce() -> Vec<std::net::SocketAddr> + Send + 'static,
 ) -> bool {
     block_on_worker(async move {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
@@ -782,6 +782,8 @@ fn apply_pinned(
         let Some(state) = engine.as_mut().filter(|s| s.current(session, observed)) else {
             return false;
         };
+        // Read the same normalized list as system DNS, after the lane wait.
+        let servers = if network == 0 { Vec::new() } else { servers() };
         let wifi = mode == TunnelMode::Direct && network != 0 && !servers.is_empty();
         if !wifi {
             state.live_dns.set_wifi(&state.tunnel, None);
@@ -821,7 +823,6 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     raw_mode: JString,
     pin: jlong,
     network: jlong,
-    raw_servers: JString,
 ) -> jboolean {
     let Ok(raw_mode) = env.get_string(&raw_mode) else {
         return JNI_FALSE;
@@ -829,26 +830,13 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetWifiMod
     let Ok(mode) = String::from(raw_mode).parse() else {
         return JNI_FALSE;
     };
-    let Ok(raw_servers) = env.get_string(&raw_servers) else {
-        return JNI_FALSE;
-    };
-    let raw_servers: String = raw_servers.into();
-    let mut servers = Vec::new();
-    for server in raw_servers.split(',').filter(|server| !server.is_empty()) {
-        let Ok(address) = server.parse() else {
-            return JNI_FALSE;
-        };
-        if !servers.contains(&address) {
-            servers.push(address);
-        }
-    }
     apply_pinned(
         session as u64,
         observed as u64,
         mode,
         pin as u64,
         network as u64,
-        servers,
+        system_dns::servers,
     ) as jboolean
 }
 

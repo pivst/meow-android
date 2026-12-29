@@ -12,6 +12,8 @@ import android.os.Looper
 import androidx.annotation.RequiresApi
 import io.github.madeye.meow.traffic.TrafficNetwork
 import java.net.InetAddress
+import java.net.Inet6Address
+import java.net.NetworkInterface
 import timber.log.Timber
 
 /** A single delivery always describes one physical network. Consumers that only
@@ -22,10 +24,12 @@ internal data class PhysicalNetworkSnapshot(
     val capabilities: NetworkCapabilities?,
     val links: LinkProperties?,
     val identity: WifiIdentity,
+    val dns: List<String>,
 )
 
 internal class PhysicalGeneration<T>(private val onDnsServers: (List<String>) -> Unit = {}) {
-    private var lastDns: List<String>? = null
+    var lastDns: List<String>? = null
+        private set
 
     fun updateDns(servers: List<String>) {
         if (servers == lastDns) return
@@ -36,6 +40,7 @@ internal class PhysicalGeneration<T>(private val onDnsServers: (List<String>) ->
     fun publish(network: T?, servers: List<String>, onChange: () -> Unit) {
         val moved = moveTo(network)
         // A handover tears down old sockets. Immediate redials need the new DNS.
+        if (moved) lastDns = null
         updateDns(servers)
         if (moved) onChange()
     }
@@ -109,7 +114,7 @@ internal class DefaultNetwork(
         links = properties
         if (network == current) {
             physical.updateDns(extractSystemDns(properties))
-            if (Build.VERSION.SDK_INT >= 28 && onSnapshot != null && capabilities != null) emitIdentity()
+            if (onSnapshot != null && (capabilities != null || Build.VERSION.SDK_INT < 26)) emitIdentity()
         }
     }
 
@@ -132,10 +137,14 @@ internal class DefaultNetwork(
 
     private fun emitSnapshot(identity: WifiIdentity) {
         val network = physical.confirmed(selected)
-        onSnapshot?.invoke(PhysicalNetworkSnapshot(
+        val deliver = onSnapshot ?: return
+        val snapshot = PhysicalNetworkSnapshot(
             network, physical.value, capabilities.takeIf { network != null }, links.takeIf { network != null },
             if (network == null) WifiIdentity() else identity,
-        ))
+            if (network == null) emptyList() else physical.lastDns.orEmpty(),
+        )
+        // Before API 26 the registration overload has no Handler parameter.
+        if (Build.VERSION.SDK_INT < 26) handler.post { deliver(snapshot) } else deliver(snapshot)
     }
 
     private fun safeCapabilities(network: Network): NetworkCapabilities? = try {
@@ -268,7 +277,11 @@ internal fun currentSystemDns(context: Context): List<String> = try {
 }
 
 internal fun extractSystemDns(linkProperties: LinkProperties?): List<String> =
-    filterSystemDnsAddresses(linkProperties?.dnsServers.orEmpty())
+    filterSystemDnsAddresses(linkProperties?.dnsServers.orEmpty()) {
+        linkProperties?.interfaceName?.let { name ->
+            runCatching { NetworkInterface.getByName(name)?.index }.getOrNull()
+        }
+    }
 
 internal val TUN_DNS_ROUTERS: Set<InetAddress> = setOf(
     InetAddress.getByName(VpnService.PRIVATE_VLAN4_ROUTER),
@@ -280,23 +293,20 @@ internal val TUN_DNS_ROUTERS: Set<InetAddress> = setOf(
  * unspecified, multicast, and the VPN's own TUN DNS router addresses so
  * `system` DNS queries can never loop back into tun2socks.
  */
-internal fun filterSystemDnsAddresses(addresses: Iterable<InetAddress>): List<String> {
-    val out = ArrayList<String>()
-    for (addr in addresses) {
-        if (addr.isLoopbackAddress ||
-            addr.isAnyLocalAddress ||
-            addr.isMulticastAddress ||
-            addr in TUN_DNS_ROUTERS
-        ) {
-            continue
-        }
-        val host = addr.hostAddress?.takeIf { it.isNotEmpty() } ?: continue
-        if (host !in out) {
-            out += host
-        }
-    }
-    return out
-}
+internal fun filterSystemDnsAddresses(
+    addresses: Iterable<InetAddress>,
+    interfaceIndex: () -> Int? = { null },
+): List<String> = addresses.mapNotNull { address ->
+    // getByAddress canonicalizes IPv4-mapped IPv6, but loses the zone.
+    val ip = InetAddress.getByAddress(address.address)
+    if (ip.isLoopbackAddress || ip.isAnyLocalAddress || ip.isMulticastAddress || ip in TUN_DNS_ROUTERS)
+        return@mapNotNull null
+    val host = ip.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+    if (ip !is Inet6Address) return@mapNotNull host
+    val scope = (address as? Inet6Address)?.scopeId?.takeIf { it > 0 }
+        ?: if (ip.isLinkLocalAddress) interfaceIndex()?.takeIf { it > 0 } ?: return@mapNotNull null else null
+    if (scope != null) "$host%$scope" else host
+}.distinct()
 
 /** The transports a logbook entry names a network by, in that order. */
 internal fun NetworkCapabilities.transportNames(): List<String> = listOfNotNull(

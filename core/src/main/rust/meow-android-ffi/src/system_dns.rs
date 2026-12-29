@@ -28,12 +28,13 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeSetSystemD
     session: jni::sys::jlong,
     observed: jni::sys::jlong,
     servers: JObjectArray,
+    moved: jni::sys::jboolean,
 ) {
     let raw = read_string_array(&mut env, &servers);
-    deliver(session as u64, observed as u64, &raw);
+    deliver(session as u64, observed as u64, &raw, moved != 0);
 }
 
-pub(super) fn deliver(session: u64, observed: u64, raw: &[String]) -> bool {
+pub(super) fn deliver(session: u64, observed: u64, raw: &[String], moved: bool) -> bool {
     let engine = crate::ENGINE.lock();
     if !engine
         .as_ref()
@@ -41,7 +42,7 @@ pub(super) fn deliver(session: u64, observed: u64, raw: &[String]) -> bool {
     {
         return false;
     }
-    install(engine.as_ref(), raw)
+    install(engine.as_ref(), raw, moved)
 }
 
 pub(crate) fn read_string_array(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {
@@ -70,13 +71,21 @@ pub(crate) fn read_string_array(env: &mut JNIEnv, array: &JObjectArray) -> Vec<S
 /// to scanning a non-existent `/etc/resolv.conf`.
 #[cfg(test)]
 pub(crate) fn update(raw_servers: &[String]) -> bool {
-    install(crate::ENGINE.lock().as_ref(), raw_servers)
+    install(crate::ENGINE.lock().as_ref(), raw_servers, false)
 }
 
-pub(crate) fn install(state: Option<&crate::EngineState>, raw_servers: &[String]) -> bool {
+pub(super) fn servers() -> Vec<SocketAddr> {
+    LAST_SERVERS.lock().clone().unwrap_or_default()
+}
+
+pub(crate) fn install(
+    state: Option<&crate::EngineState>,
+    raw_servers: &[String],
+    moved: bool,
+) -> bool {
     let parsed = parse_servers(raw_servers);
     let mut last = LAST_SERVERS.lock();
-    if last.as_deref() == Some(parsed.as_slice()) {
+    if !moved && last.as_deref() == Some(parsed.as_slice()) {
         return false;
     }
     *last = Some(parsed.clone());
@@ -103,6 +112,13 @@ pub(crate) fn parse_servers(raw_servers: &[String]) -> Vec<SocketAddr> {
         }
         let Some(addr) = meow_dns::parse_system_nameserver_token(token) else {
             continue;
+        };
+        let addr = match addr {
+            SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => continue,
+            SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+                SocketAddr::new(addr.ip().to_canonical(), 53)
+            }
+            _ => addr,
         };
         if !is_usable_system_dns(addr.ip()) {
             continue;
@@ -182,5 +198,74 @@ mod tests {
         assert!(update(&second), "changing servers reports change");
         assert!(update(&[]), "clearing servers reports change");
         assert!(!update(&[]), "repeat clear is a no-op");
+    }
+
+    #[test]
+    fn physical_dns_vectors() {
+        let _serial = SERIAL.lock();
+        let _reset = ResetGuard;
+        let physical = [
+            "::ffff:192.0.2.1",
+            "192.0.2.1",
+            "fe80::1",
+            "fe80::1%0",
+            "fe80::1%4",
+            "fe80::1%4",
+            "fe80::1%5",
+            "::ffff:172.19.0.2",
+            "::",
+            "::1",
+            "ff02::1",
+        ]
+        .map(String::from);
+        let expected = ["192.0.2.1:53", "[fe80::1%4]:53", "[fe80::1%5]:53"]
+            .map(|s| s.parse::<SocketAddr>().unwrap());
+        assert_eq!(parse_servers(&physical), expected);
+        let _running = crate::test_support::start(
+            "rules: ['MATCH,REJECT']",
+            crate::engine::DnsUpstreams::Builtin,
+            "dns-equal",
+        );
+        let engine = crate::ENGINE.lock();
+        let state = engine.as_ref().unwrap();
+        let resolver = state.tunnel.resolver();
+        assert!(install(Some(state), &physical, true));
+        assert_eq!(servers(), expected);
+        resolver.preload_cache(
+            "cached.invalid",
+            &["192.0.2.17".parse().unwrap()],
+            std::time::Duration::from_secs(60),
+        );
+        assert!(!install(Some(state), &physical, false));
+        assert!(!resolver.dns_results(None, 100).is_empty());
+        assert!(install(Some(state), &physical, true));
+        assert!(resolver.dns_results(None, 100).is_empty());
+        let session = state.session_id;
+        drop(engine);
+        assert!(crate::apply_pinned(
+            session,
+            0,
+            meow_common::TunnelMode::Direct,
+            41,
+            41,
+            servers
+        ));
+        let first = crate::engine::tunnel().unwrap().resolver();
+        let next = crate::leave_wifi(session, meow_common::TunnelMode::Rule, true);
+        assert!(servers().is_empty());
+        assert!(!deliver(session, 0, &physical, false));
+        assert!(deliver(session, next, &physical, false));
+        assert!(crate::apply_pinned(
+            session,
+            next,
+            meow_common::TunnelMode::Direct,
+            42,
+            42,
+            servers
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &crate::engine::tunnel().unwrap().resolver()
+        ));
     }
 }
