@@ -7,6 +7,7 @@ import io.github.madeye.meow.Core
 import io.github.madeye.meow.core.MeowCore
 import io.github.madeye.meow.database.ClashProfile
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
@@ -45,15 +46,20 @@ class ProxyProbeTest {
         val responder = thread(isDaemon = true) {
             try {
                 while (true) {
-                    server.accept().use { socket ->
-                        val reader = socket.getInputStream().bufferedReader()
-                        while (!reader.readLine().isNullOrEmpty()) { /* consume request headers */ }
-                        val body = "{\"ip\":\"198.51.100.1\"}".toByteArray()
-                        socket.getOutputStream().apply {
-                            write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                            write(body)
-                            flush()
+                    val client = server.accept()
+                    try {
+                        client.use { socket ->
+                            val reader = socket.getInputStream().bufferedReader()
+                            while (!reader.readLine().isNullOrEmpty()) { /* consume request headers */ }
+                            val body = "{\"ip\":\"198.51.100.1\"}".toByteArray()
+                            socket.getOutputStream().apply {
+                                write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                                write(body)
+                                flush()
+                            }
                         }
+                    } catch (_: IOException) {
+                        // The cancelled probe may hang up before its answer.
                     }
                 }
             } catch (e: java.net.SocketException) {
