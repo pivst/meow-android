@@ -18,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.madeye.meow.core.MeowCore
 import io.github.madeye.meow.core.R
+import io.github.madeye.meow.preference.WifiModeState
 import io.github.madeye.meow.utils.Action
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -165,8 +166,15 @@ class ServiceNotification(
         post()
     }
 
+    internal fun showRouting(state: WifiModeState) {
+        if (!state.engineRunning) return
+        builder.setContentText(state.routingStatus(service::getString))
+        if (connected) post()
+    }
+
     /** A restart is underway: the speed would be stale until it connects. */
     fun showConnecting() {
+        builder.setSubText(null)
         builder.setContentText(service.getText(R.string.notification_connecting))
         post()
     }
@@ -214,7 +222,7 @@ class ServiceNotification(
     }
 
     private fun show(speed: Speed) {
-        builder.setContentText(speed.text)
+        builder.setSubText(speed.text)
         post()
     }
 

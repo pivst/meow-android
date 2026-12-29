@@ -43,13 +43,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,7 +92,7 @@ internal fun ModeSegments(
                     }
                     Text(
                         modeName(entry), maxLines = 1,
-                        autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = LocalTextStyle.current.fontSize),
+                        autoSize = TextAutoSize.StepBased(minFontSize = 12.sp, maxFontSize = LocalTextStyle.current.fontSize),
                     )
                 }
             }
@@ -108,23 +107,29 @@ internal fun WifiHomeContext(
     onAction: (WifiModeCommand) -> Unit,
     onFix: () -> Unit,
 ) {
-    if (!state.config.enabled || !state.canSelect) return
     val colors = MaterialTheme.meow
+    val needsFix = state.dns == WifiModeState.Dns.Waiting || !state.modeApplied
+    val directDefault = state.defaultMode == RouteMode.Direct && (state.overrideMode != null || state.matched != null)
+    val status = state.routingStatus(LocalContext.current::getString)
+    Text(
+        if (directDefault) "$status · ${stringResource(R.string.wifi_direct_default)}" else status,
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).testTag("wifi_routing_status"),
+        color = if (needsFix) colors.warning else colors.mutedText,
+        style = MaterialTheme.typography.bodyMedium,
+        autoSize = TextAutoSize.StepBased(minFontSize = 12.sp, maxFontSize = 14.sp),
+        maxLines = 2,
+    )
+    if (!state.config.enabled || !state.canSelect) return
     val ssid = state.ssid
     val temporary = state.overrideMode != null
     val unreadable = state.wifi && ssid == null
     val opensNetworks = !temporary && state.matched != null && state.modeApplied
     val mode = modeName(state.mode)
-    val title = when {
-        !state.modeApplied -> stringResource(R.string.wifi_action_failed)
-        temporary -> stringResource(R.string.wifi_for_now, mode)
+    val label = when {
+        temporary -> stringResource(R.string.wifi_until_change)
         unreadable -> wifiUnavailable(state.access)
-        opensNetworks -> stringResource(R.string.wifi_remembered_here, ssid.orEmpty(), mode)
-        else -> stringResource(R.string.wifi_using_default, ssid ?: stringResource(R.string.wifi_mobile), mode)
+        else -> ssid ?: stringResource(R.string.wifi_mobile)
     }
-    val label = if (state.defaultMode == RouteMode.Direct && (temporary || unreadable || opensNetworks || !state.modeApplied)) {
-        stringResource(R.string.wifi_default_direct_context, title)
-    } else title
     val open = if (opensNetworks) {
         Modifier.clickable(onClickLabel = stringResource(R.string.wifi_networks), role = Role.Button, onClick = onNetworks)
     } else Modifier
@@ -144,20 +149,15 @@ internal fun WifiHomeContext(
             modifier = Modifier.size(18.dp),
             tint = if (unreadable) colors.warning else colors.accent,
         )
-        val emphasized = if (temporary) mode else ssid
+        // Only the network name may be ellipsized. Actions measure first.
         Text(
-            buildAnnotatedString {
-                append(label)
-                val start = emphasized?.let(label::indexOf) ?: -1
-                if (start >= 0 && emphasized != null) addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, start + emphasized.length)
-            },
-            modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+            label, modifier = Modifier.weight(1f).padding(vertical = 4.dp),
             style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (ssid != null) FontWeight.Bold else FontWeight.Normal,
             color = if (temporary) colors.ginger else colors.mutedText,
-            maxLines = 1,
-            // Keep the mode and any Direct default visible on narrow screens.
-            overflow = if (temporary) TextOverflow.MiddleEllipsis else TextOverflow.StartEllipsis,
-            autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp),
+            maxLines = if (!temporary && ssid != null) 1 else 2,
+            overflow = if (!temporary && ssid != null) TextOverflow.Ellipsis else TextOverflow.Clip,
+            autoSize = TextAutoSize.StepBased(minFontSize = 12.sp, maxFontSize = 14.sp),
         )
         if (temporary) {
             val resetLabel = stringResource(R.string.wifi_reset_label)
@@ -168,7 +168,9 @@ internal fun WifiHomeContext(
             ) { Text(stringResource(R.string.wifi_reset)) }
         }
         when {
-            !state.modeApplied -> Unit
+            needsFix -> TextButton(onClick = {
+                if (state.modeApplied) onNetworks() else onAction(WifiModeCommand.Refresh)
+            }) { Text(stringResource(R.string.wifi_fix)) }
             opensNetworks -> Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.mutedText)
             ssid != null -> RememberButton(state, onAction)
             temporary -> {

@@ -141,6 +141,7 @@ object BaseService {
         }
 
         internal fun wifiModeChanged(state: WifiModeState) = launch {
+            data?.notification?.showRouting(state)
             val snapshot = Json.encodeToString(state)
             broadcast { it.wifiModeChanged(snapshot) }
         }

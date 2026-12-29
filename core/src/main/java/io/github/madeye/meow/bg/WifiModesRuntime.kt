@@ -95,10 +95,19 @@ internal class WifiModesRuntime(
         val onNetwork: (Network?, NetworkCapabilities?) -> Unit,
     )
 
-    private fun leave(moved: Boolean) {
+    private fun leave(moved: Boolean, stopping: Boolean = false) {
         val old = session ?: return
-        val stamp = MeowCore.nativeLeaveWifi(old.id, (savedDefault ?: old.profileMode).wire, moved)
+        val saved = savedDefault
+        val base = saved ?: old.profileMode
+        val stamp = MeowCore.nativeLeaveWifi(old.id, base.wire, moved)
         session = old.copy(observed = stamp)
+        // Withdraw stale status and actions too, even if the FIFO is stalled.
+        lastState?.let {
+            val baseState = WifiModeState(config = it.config, defaultMode = base, mode = base,
+                followsProfile = saved == null, engineRunning = !stopping, revision = it.revision)
+            lastState = baseState
+            publish(baseState)
+        }
     }
 
     private fun deliverDns(moved: Boolean = false) {
@@ -120,7 +129,7 @@ internal class WifiModesRuntime(
 
     suspend fun detach(id: Long) = submit(Unit) { done ->
         if (session?.id == id || session == null) {
-            leave(false)
+            leave(false, stopping = true)
             session = null
             queue.trySend { controller.stop() }
             observe()
@@ -130,14 +139,20 @@ internal class WifiModesRuntime(
     }
 
     fun refresh() {
+        val expected = session
         if (refreshPending.compareAndSet(false, true)) observer.post {
             refreshPending.set(false)
-            observe()
+            if (session === expected) observe()
         }
     }
 
     fun sendSnapshot() {
-        observer.post { observe(force = true) }
+        // A newly registered listener must get a snapshot even if a same-link
+        // update supersedes this refresh without changing the rendered state.
+        observer.post {
+            observe()
+            lastState?.let(publish)
+        }
     }
 
     suspend fun command(command: WifiModeCommand): WifiModeCommand.Result {
@@ -151,7 +166,6 @@ internal class WifiModesRuntime(
     private fun observe(
         next: PhysicalNetworkSnapshot? = physical,
         command: WifiModeCommand = WifiModeCommand.Refresh,
-        force: Boolean = false,
         done: (WifiModeCommand.Result) -> Unit = {},
     ) {
         val previous = physical
@@ -184,6 +198,8 @@ internal class WifiModesRuntime(
             } catch (_: IOException) {
                 WifiModeCommand.Result.Failed
             }
+            val success = session === ticket && reconcile(ticket, current, now)
+            done(if (result == WifiModeCommand.Result.Applied && !success) WifiModeCommand.Result.Failed else result)
             val read = controller.enabled
             observer.post {
                 if (session !== ticket) return@post
@@ -193,8 +209,6 @@ internal class WifiModesRuntime(
                     monitor.refreshIdentity(names)
                 }
             }
-            val success = session === ticket && reconcile(ticket, next, now, force)
-            done(if (result == WifiModeCommand.Result.Applied && !success) WifiModeCommand.Result.Failed else result)
         }
         if (queued.isFailure) done(WifiModeCommand.Result.Failed)
     }
@@ -213,7 +227,7 @@ internal class WifiModesRuntime(
         savedDefault ?: running?.profileMode ?: Core.currentProfile?.yamlContent?.let(RouteMode::configured) ?: RouteMode.Rule
 
     private fun reconcile(
-        running: Session?, physical: PhysicalNetworkSnapshot?, access: WifiIdentity.Access, force: Boolean,
+        running: Session?, physical: PhysicalNetworkSnapshot?, access: WifiIdentity.Access,
     ): Boolean {
         val desired = controller.state(defaultMode(running), access)
         val network = physical?.network?.networkHandle ?: 0L
@@ -225,15 +239,16 @@ internal class WifiModesRuntime(
         val provider = if (Build.VERSION.SDK_INT >= 29) {
             physical?.links?.privateDnsServerName
         } else null
-        val state = desired.copy(
+        val applied = desired.copy(
             privateDnsProvider = provider,
             mode = if (success) desired.mode else MeowCore.nativeEngineMode()?.let(RouteMode::fromWire) ?: desired.defaultMode,
             followsProfile = savedDefault == null,
             engineRunning = running != null,
             modeApplied = success,
         )
+        val state = applied.copy(dns = applied.dnsStatus(handle != 0L, !physical?.dns.isNullOrEmpty()))
         observer.post {
-            if (session === running && (force || lastState != state)) {
+            if (session === running && this.physical === physical && lastState != state) {
                 lastState = state
                 publish(state)
             }

@@ -19,14 +19,11 @@
     <string name="wifi_forget">忘记此网络</string>
     <string name="wifi_done">完成</string>
     <string name="wifi_remember">记住</string>
-    <string name="wifi_remembered_here">%1$s · 已记住%2$s模式</string>
-    <string name="wifi_for_now">暂用%1$s模式，换网络后恢复</string>
     <string name="wifi_mobile">移动数据</string>
     <string name="wifi_reset">恢复</string>
     <string name="wifi_reset_label">恢复原有模式</string>
     <string name="wifi_set_default_label">将%1$s设为默认模式</string>
     <string name="wifi_set_default">设为默认</string>
-    <string name="wifi_default_direct_context">%1$s · 默认直连</string>
     <string name="wifi_default_direct_warning">所有未记住的网络（包括移动数据）都会直连</string>
     <string name="wifi_direct_here">在 %1$s 上直连</string>
     <string name="wifi_remember_dns">同时使用此网络的 DNS</string>
@@ -45,11 +42,12 @@
     <string name="wifi_permission_step_one">选择「仅在使用 Meow 时允许」</string>
     <string name="wifi_permission_step_two">选择「始终允许」，Meow 在后台运行时也能切换模式</string>
     <string name="wifi_continue">继续</string>
-    <string name="wifi_using_default">%1$s · 使用默认模式（%2$s）</string>
     <string name="wifi_follow_profile">跟随配置文件</string>
     <string name="wifi_not_now">暂不</string>
     <string name="wifi_dns_switch">使用此网络的 DNS</string>
     <string name="wifi_dns_subtitle">使用此网络的 DNS 服务器解析应用和直连目标。</string>
     <string name="wifi_dns_row">使用此网络的 DNS</string>
     <string name="wifi_dns_private">Wi-Fi DNS 使用明文查询，Android 私人 DNS（%1$s）不适用。</string>
+    <string name="wifi_until_change">换网络后恢复</string>
+    <string name="wifi_direct_default">默认直连</string>
 </resources>

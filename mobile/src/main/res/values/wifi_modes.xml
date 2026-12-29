@@ -19,14 +19,11 @@
     <string name="wifi_forget">Forget this network</string>
     <string name="wifi_done">Done</string>
     <string name="wifi_remember">Remember</string>
-    <string name="wifi_remembered_here">%1$s · %2$s is remembered here</string>
-    <string name="wifi_for_now">%1$s until you switch networks</string>
     <string name="wifi_mobile">Mobile data</string>
     <string name="wifi_reset">Reset</string>
     <string name="wifi_reset_label">Reset temporary mode</string>
     <string name="wifi_set_default_label">Set %1$s as the default mode</string>
     <string name="wifi_set_default">Set as default</string>
-    <string name="wifi_default_direct_context">%1$s · Direct by default</string>
     <string name="wifi_default_direct_warning">Mobile data and all Wi-Fi networks without a saved rule will use Direct.</string>
     <string name="wifi_direct_here">Use Direct on %1$s</string>
     <string name="wifi_remember_dns">Also use this network’s DNS</string>
@@ -45,11 +42,12 @@
     <string name="wifi_permission_step_one">Allow location while using Meow</string>
     <string name="wifi_permission_step_two">Pick \"Allow all the time\", so modes switch while Meow runs in the background</string>
     <string name="wifi_continue">Continue</string>
-    <string name="wifi_using_default">%1$s · Using default (%2$s)</string>
     <string name="wifi_follow_profile">Follow profile</string>
     <string name="wifi_not_now">Not now</string>
     <string name="wifi_dns_switch">Use this network\'s DNS</string>
     <string name="wifi_dns_subtitle">Use this network’s DNS servers for apps and direct connections.</string>
     <string name="wifi_dns_row">Uses this network\'s DNS</string>
     <string name="wifi_dns_private">Wi-Fi DNS uses plain DNS. Android Private DNS (%1$s) does not apply.</string>
+    <string name="wifi_until_change">Until the network changes</string>
+    <string name="wifi_direct_default">Direct by default</string>
 </resources>

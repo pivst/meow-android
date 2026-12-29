@@ -57,13 +57,24 @@ class WifiModesUiTest {
         }
     }
 
+    @Test fun waitingShowsAppliedStatusAndAnEditorEvenForALongName() {
+        var opened = false
+        val ssid = "A".repeat(32)
+        val shown = connected.copy(ssid = ssid, config = WifiModeConfig(true, listOf(rule.copy(ssid = ssid, dns = "wifi"))),
+            engineRunning = true, dns = WifiModeState.Dns.Waiting)
+        home(shown, networks = { opened = true })
+        compose.onNodeWithText(shown.routingStatus(context::getString)).assertExists()
+        compose.onNodeWithText(text(R.string.wifi_fix)).performClick()
+        compose.runOnIdle { assertTrue(opened) }
+    }
+
     @Test fun rememberedRowOpensNetworksAndModeRemainsEnabled() {
         var opened = false
         var selected: RouteMode? = null
         home(connected, select = { selected = it }, networks = { opened = true })
         compose.onNodeWithTag("route_mode_direct").assertIsSelected()
         compose.onNodeWithTag("route_mode_rule").assertIsEnabled().performClick()
-        compose.onNodeWithText(text(R.string.wifi_remembered_here, "HomeNet", text(R.string.route_mode_direct))).assertExists()
+        compose.onNodeWithText("HomeNet").assertExists()
         compose.onNodeWithTag("wifi_home_context").performClick()
         compose.runOnIdle {
             assertTrue(opened)
@@ -75,7 +86,7 @@ class WifiModesUiTest {
         var remembered = false
         home(connected.copy(mode = RouteMode.Rule, overrideMode = RouteMode.Rule), action = { remembered = it is WifiModeCommand.SetRule })
         compose.onNodeWithTag("route_mode_rule").assertIsSelected()
-        compose.onNodeWithText(text(R.string.wifi_for_now, text(R.string.route_mode_rule))).assertExists()
+        compose.onNodeWithText(text(R.string.wifi_until_change)).assertExists()
         compose.onNodeWithTag("wifi_reset").assertIsEnabled().assertContentDescriptionEquals(text(R.string.wifi_reset_label))
         compose.onNodeWithText(text(R.string.wifi_remember)).performClick()
         compose.runOnIdle { assertTrue(remembered) }
@@ -84,7 +95,7 @@ class WifiModesUiTest {
     @Test fun newNetworkShowsDefaultAndOffersExplicitRemember() {
         var remembered = false
         home(connected.copy(ssid = "Café Lumen", mode = RouteMode.Rule), action = { remembered = it is WifiModeCommand.SetRule })
-        compose.onNodeWithText(text(R.string.wifi_using_default, "Café Lumen", text(R.string.route_mode_rule))).assertExists()
+        compose.onNodeWithText("Café Lumen").assertExists()
         compose.onNodeWithText(text(R.string.wifi_remember)).performClick()
         compose.runOnIdle { assertTrue(remembered) }
     }
@@ -107,8 +118,7 @@ class WifiModesUiTest {
 
     @Test fun mobileShowsDefaultWithoutActions() {
         home(connected.copy(ssid = null, wifi = false, defaultMode = RouteMode.Direct))
-        compose.onNodeWithText(text(R.string.wifi_using_default, text(R.string.wifi_mobile),
-            text(R.string.route_mode_direct))).assertExists()
+        compose.onNodeWithText(text(R.string.wifi_mobile)).assertExists()
         compose.onNodeWithTag("wifi_remember").assertDoesNotExist()
         compose.onNodeWithTag("wifi_set_default").assertDoesNotExist()
     }

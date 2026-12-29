@@ -2,6 +2,7 @@ package io.github.madeye.meow.preference
 
 import io.github.madeye.meow.api.RouteMode
 import io.github.madeye.meow.bg.WifiIdentity
+import io.github.madeye.meow.core.R
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -19,8 +20,41 @@ data class WifiModeState(
     val followsProfile: Boolean = true,
     val engineRunning: Boolean = false,
     val modeApplied: Boolean = true,
+    val dns: Dns = Dns.Off,
     val privateDnsProvider: String? = null,
 ) {
+    @Serializable enum class Dns { Off, Active, Waiting, Failed }
+
+    internal fun dnsStatus(requested: Boolean, hasServers: Boolean) = when {
+        !engineRunning || !requested -> Dns.Off
+        !modeApplied -> Dns.Failed
+        !hasServers -> Dns.Waiting
+        else -> Dns.Active
+    }
+
+    // Only localized constants enter this string. It also appears on the lock screen.
+    fun routingStatus(text: (Int) -> String): String {
+        val applied = when (mode) {
+            RouteMode.Rule -> R.string.routing_rule
+            RouteMode.Global -> R.string.routing_global
+            RouteMode.Direct -> R.string.routing_direct
+        }
+        val source = when {
+            !modeApplied -> R.string.routing_engine
+            overrideMode != null -> R.string.routing_temporary
+            matched != null -> R.string.routing_saved
+            followsProfile -> R.string.routing_profile
+            else -> R.string.routing_default
+        }
+        val status = if (!engineRunning) R.string.routing_stopped else when (dns) {
+            Dns.Active -> R.string.routing_dns_active
+            Dns.Waiting -> R.string.routing_dns_waiting
+            Dns.Failed -> R.string.routing_dns_failed
+            Dns.Off -> R.string.routing_dns_off
+        }
+        return listOf(applied, source, status).joinToString(" · ", transform = text)
+    }
+
     fun pinHandle(handle: Long): Long =
         if (wifi && generation != null && config.enabled && mode == RouteMode.Direct &&
             (overrideMode == RouteMode.Direct || matched?.routeMode == RouteMode.Direct)) handle else 0L

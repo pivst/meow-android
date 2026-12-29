@@ -10,6 +10,8 @@ import io.github.madeye.meow.preference.WifiModeCommand.SetRule
 import io.github.madeye.meow.preference.WifiModeCommand.Result
 import io.github.madeye.meow.preference.WifiModeConfig
 import io.github.madeye.meow.preference.WifiModeRule
+import io.github.madeye.meow.preference.WifiModeState
+import io.github.madeye.meow.preference.WifiModeState.Dns
 import java.io.IOException
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
@@ -63,6 +65,32 @@ class WifiModeControllerTest {
         assertEquals(0L, state.dnsHandle(28, 44))
         select(Global)
         assertEquals(0L, state.pinHandle(44))
+    }
+
+    @Test fun home_scope_and_status() {
+        join("Home")
+        fun current(servers: Boolean, running: Boolean = true, success: Boolean = true): WifiModeState {
+            val shown = state.copy(engineRunning = running, modeApplied = success)
+            val status = shown.dnsStatus(shown.dnsHandle(29, 41) != 0L, servers)
+            return Json.decodeFromString(Json.encodeToString(shown.copy(dns = status)))
+        }
+        assertEquals(Dns.Off, current(true, running = false).dns)
+        assertEquals(Dns.Waiting, current(false).dns)
+        val active = current(true)
+        assertEquals(Dns.Active, active.dns)
+        assertEquals(Dns.Failed, current(true, success = false).dns)
+        val summary = active.routingStatus { it.toString() }
+        assertFalse(summary.contains("Home"))
+        assertNotEquals(summary, current(false).routingStatus { it.toString() })
+        controller.network(WifiIdentity(), null)
+        assertEquals(Dns.Off, current(true).dns)
+        join(null)
+        select(Direct)
+        assertEquals(Dns.Off, current(true).dns)
+        assertEquals(0, defaultWrites)
+        assertNotEquals(summary, current(true).routingStatus { it.toString() })
+        execute(Configure(state.target, enabled = false))
+        assertEquals(Dns.Off, current(true).dns)
     }
 
     @Test fun unnamedDirectIsTemporaryWithProfileDns() {
