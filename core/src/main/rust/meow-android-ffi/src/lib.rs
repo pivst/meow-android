@@ -292,6 +292,13 @@ fn start_engine_with_captive_portal(
     }
 }
 
+fn group_checks(config: &meow_config::Config) -> Vec<meow_common::HealthCheckSpec> {
+    meow_config::extract_health_check_specs_with_default(
+        config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
+    )
+}
+
 async fn start_engine_async(
     external_controller: Option<String>,
     secret: Option<String>,
@@ -431,6 +438,7 @@ async fn start_engine_async(
     // in both directions, which TUN netstack flows need since keepalive
     // never reaches them.
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    let checks = group_checks(&config);
     tunnel.update_routing(
         config.proxies,
         config.rules,
@@ -446,9 +454,7 @@ async fn start_engine_async(
     tunnel.spawn_background_tasks();
     // Periodic probes for url-test / fallback groups. The tasks hold a weak
     // tunnel handle, so they end with the engine.
-    tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
-        config.raw.proxy_groups.as_deref().unwrap_or(&[]),
-    ));
+    tunnel.reconcile_health_checks(&checks);
 
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -1037,6 +1043,31 @@ pub extern "system" fn Java_io_github_madeye_meow_core_MeowCore_nativeVersion(
 #[cfg(test)]
 mod tests {
     use super::ENGINE_VERSION;
+
+    #[test]
+    fn group_checks_inherit_the_profile_default_unless_overridden() {
+        let _serial = crate::test_support::SERIAL.lock();
+        for (global, expected) in [
+            ("", true),
+            ("health-check-lazy: true", true),
+            ("health-check-lazy: false", false),
+        ] {
+            let yaml = format!(
+                "{global}\nproxy-groups:\n  - {{name: inherited, type: fallback, proxies: [DIRECT]}}\n  - {{name: explicit, type: url-test, lazy: {}, proxies: [DIRECT]}}\nrules: ['MATCH,DIRECT']\n",
+                !expected
+            );
+            let stripped =
+                crate::engine::strip_and_inject(&yaml, crate::engine::DnsUpstreams::Profile, false)
+                    .unwrap();
+            let config = crate::get_runtime()
+                .block_on(meow_config::load_config_from_str(&stripped))
+                .unwrap();
+            let checks = super::group_checks(&config);
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[0].lazy, expected, "{global}");
+            assert_eq!(checks[1].lazy, !expected, "{global}");
+        }
+    }
 
     #[test]
     fn the_engine_version_is_the_pinned_release() {
