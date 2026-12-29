@@ -1589,6 +1589,7 @@ mod tests {
                     .fakeip_pool_over(resolver.fake_ip_v4_net().unwrap())
                     .unwrap()
                     .lookup(name)
+                    .expect("active fake-IP pool")
             } else {
                 rt.block_on(resolver.lookup_ipv4(name)).unwrap()
             };
