@@ -345,12 +345,17 @@ impl CaptivePortalDomain {
         }
     }
 
-    pub(crate) fn direct_rule(&self) -> String {
-        if self.include_subdomains {
-            format!("DOMAIN-SUFFIX,{},DIRECT", self.domain)
+    fn domain_rule(&self, action: &str) -> String {
+        let kind = if self.include_subdomains {
+            "DOMAIN-SUFFIX"
         } else {
-            format!("DOMAIN,{},DIRECT", self.domain)
-        }
+            "DOMAIN"
+        };
+        format!("{kind},{},{action}", self.domain)
+    }
+
+    pub(crate) fn direct_rule(&self) -> String {
+        self.domain_rule("DIRECT")
     }
 
     pub(crate) fn matches_host(&self, host: &str) -> bool {
@@ -636,14 +641,36 @@ pub(crate) fn engine_dns_block(
     dns
 }
 
-/// Whether `dns.fake-ip-filter-mode` selects whitelist semantics (where adding
-/// a domain to `fake-ip-filter` would force Fake-IP rather than bypass it).
-fn is_fake_ip_whitelist(value: Option<&serde_yaml::Value>) -> bool {
-    value
-        .and_then(serde_yaml::Value::as_str)
-        .is_some_and(|mode| {
-            mode.eq_ignore_ascii_case("whitelist") || mode.eq_ignore_ascii_case("white-list")
+/// In rule mode bare domain patterns are invalid. Keep earlier user rules
+/// (including exact exceptions within a suffix) and insert before MATCH.
+fn inject_portal_filter_rules(dns: &mut serde_yaml::Mapping, domains: &[CaptivePortalDomain]) {
+    let filter = dns
+        .entry("fake-ip-filter".into())
+        .or_insert(serde_yaml::Value::Null);
+    if filter.is_null() {
+        *filter = serde_yaml::Value::Sequence(Vec::new());
+    }
+    let Some(rules) = filter.as_sequence_mut() else {
+        return; // Leave malformed input to the config parser.
+    };
+    let end = rules
+        .iter()
+        .position(|v| {
+            v.as_str()
+                .and_then(|s| s.split_once(','))
+                .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("MATCH"))
         })
+        .unwrap_or(rules.len());
+    let mut additions = Vec::new();
+    for entry in domains {
+        if !rules[..end]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| entry.matches_rule(s)))
+        {
+            additions.push(serde_yaml::Value::String(entry.domain_rule("real-ip")));
+        }
+    }
+    rules.splice(end..end, additions);
 }
 
 /// Ensures captive-portal domains bypass Fake-IP and resolve through Android's
@@ -656,7 +683,14 @@ fn inject_captive_portal_dns(dns: &mut serde_yaml::Mapping, captive_portal: &Cap
         return;
     }
 
-    if !is_fake_ip_whitelist(dns.get("fake-ip-filter-mode")) {
+    let mode = dns
+        .get("fake-ip-filter-mode")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if mode.eq_ignore_ascii_case("rule") {
+        inject_portal_filter_rules(dns, domains);
+    } else if !mode.eq_ignore_ascii_case("whitelist") && !mode.eq_ignore_ascii_case("white-list") {
         let key = serde_yaml::Value::String("fake-ip-filter".into());
         match dns.get_mut(&key) {
             None | Some(serde_yaml::Value::Null) => {
@@ -1611,6 +1645,28 @@ rules:
         expected_rules.push("IP-CIDR,1.2.3.4/32,DIRECT,no-resolve".to_string());
         expected_rules.push("MATCH,REJECT".to_string());
         assert_eq!(doc["rules"], list(&expected_rules));
+    }
+
+    #[test]
+    fn portal_rule_filter_preserves_order_and_explicit_choices() {
+        let profile = "dns:
+  fake-ip-filter-mode: ' Rule '
+  fake-ip-filter:
+    - DOMAIN,login.wiwide.com,fake-ip
+    - DOMAIN-SUFFIX,wiwide.net,fake-ip
+    - MATCH,fake-ip
+";
+        let stripped = strip_and_inject(profile, DnsUpstreams::Profile, false).unwrap();
+        let dns = dns_of(&stripped);
+        let filter = dns["fake-ip-filter"].as_sequence().unwrap();
+        let rules: Vec<_> = filter.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(rules[0], "DOMAIN,login.wiwide.com,fake-ip");
+        assert_eq!(rules[1], "DOMAIN-SUFFIX,wiwide.net,fake-ip");
+        assert!(rules.contains(&"DOMAIN-SUFFIX,wiwide.com,real-ip"));
+        assert!(rules.contains(&"DOMAIN,captive.apple.com,real-ip"));
+        assert!(!rules.contains(&"DOMAIN-SUFFIX,wiwide.net,real-ip"));
+        assert_eq!(rules.last(), Some(&"MATCH,fake-ip"));
+        assert!(rules.iter().all(|s| s.contains(',')));
     }
 
     #[test]
