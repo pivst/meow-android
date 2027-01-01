@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to AI coding agents (Claude Code, Codex, etc.) when working with code in this repository.
 
 ## Build Commands
 
@@ -57,9 +57,24 @@ cd core/src/main/rust/meow-android-ffi && cargo fmt --check && cd -
 
 Run Android lint and the unit tests after Kotlin changes, clippy/rustfmt after Rust changes.
 
+## UI Verification & PR Screenshots
+
+**Any PR that adds or changes user-visible UI (screens, dialogs, rows, banners, badges, icons, navigation, or copy/layout) should include screenshot verification of the rendered result.**
+
+- **Include screenshots in the PR whenever possible**: attach or embed before/after or key-state screenshots in the PR description under `## Screenshots / Visual Verification`. If your environment can only use `gh` CLI (which cannot upload binary attachments to PR descriptions), present the rendered screenshots directly to the reviewer/user and summarize what was visually verified in the PR body. **Never commit temporary screenshot PNGs, scratch tests, or temporary Gradle dependencies into the repository.**
+- **For non-UI PRs** (pure Rust, VPN/engine logic, CI workflows, docs), mark the screenshot section `N/A (non-UI change)`.
+- **What to visually check before pushing**:
+  - **Narrow viewports & English/non-CJK labels** (e.g. `w360dp-h800dp` in `en-rUS`, plus `zh-rCN` or the affected locale): confirm labels never wrap mid-word (e.g. `Versio\nn`), rows stay aligned, and long dynamic values (alpha versions, domains, IPs, URLs) truncate or wrap cleanly.
+  - **Light & Dark themes**: verify both `MeowTheme(darkTheme = false)` and `MeowTheme(darkTheme = true)` for text contrast, card borders, badges, and modal backdrops.
+  - **Interactive states**: cover dialogs, dropdowns/menus, empty vs populated lists, and validation errors when touched.
+  - **Inspect every rendered image yourself** before sharing — never attach unchecked screenshots.
+- **How to capture screenshots**:
+  - **Emulator or physical device**: `adb exec-out screencap -p > screenshot.png`.
+  - **Headless / no-emulator environments**: render the composable inside a temporary Robolectric (`@GraphicsMode(GraphicsMode.Mode.NATIVE)`) + `createAndroidComposeRule<ComponentActivity>()` unit test with device `qualifiers` (such as `en-rUS-w360dp-h800dp-xxhdpi` and `zh-rCN-w412dp-h915dp-xxhdpi`), drawing `activity.window.decorView` (and any `WindowManagerGlobal.mViews` dialog/popup roots) directly onto a `Canvas(bitmap)` — Compose's `onRoot().captureToImage()` times out under Robolectric. Revert temporary `mobile/build.gradle.kts` edits and delete the temporary test immediately after capturing.
+
 ## Releases
 
-GitHub releases are built and signed in CI (`.github/workflows/release.yml`): push a `v*` tag and the workflow attaches `meow-<tag>-universal.apk`, signed with the release key, to that tag's release, or creates the release as a draft from the version's `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`. Do not attach a locally signed APK yourself; the workflow replaces one of the same name. A dispatch of the workflow is a dry run (signed APK as an artifact, nothing published). `apk.yml` signs `main`'s arm64 APK with the same key, so it updates a release in place; PR builds keep a throwaway key. The Play AAB still goes out locally via fastlane.
+GitHub releases are built and signed in CI (`.github/workflows/release.yml`): push a `v*` tag and the workflow attaches `meow-<tag>-universal.apk`, signed with the release key, to that tag's release, or creates the release as a draft from the version's `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`. Do not attach a locally signed APK yourself; the workflow replaces one of the same name. A dispatch of the workflow is a dry run (signed APK as an artifact, nothing published). `apk.yml` signs `main`'s arm64 APK with the same key (stamped with `+alpha.<sha>` in `versionName` via `-PVERSION_SUFFIX`) and publishes it to the rolling `Prerelease-Alpha` pre-release in a separate job without access to the `release` environment's secrets, so it updates a GitHub release in place; PR builds keep a throwaway key. The Play AAB still goes out locally via fastlane.
 
 The release key (CN=meow-android, SHA-256 `21ebc43a…22eff`) lives in the `release` environment's `RELEASE_*` secrets, which only `main` and `v*` tags can read, and is used only by jobs that are handed an already built APK (`.github/scripts/sign-apk.sh`, which also rejects any other certificate). The repository-level `KEYSTORE_*` secrets are madeye's older key (releases up to v1.0.8, SHA-256 `5540c1f2…76b5`); nothing uses them. An APK under the new key cannot update an install of v1.0.8 or earlier, so the first such release has to tell users to uninstall and reinstall.
 
@@ -189,7 +204,7 @@ engine's own controller API on loopback, which crosses into `:vpn`.
 ```
 mobile → core (Compose lives only in :mobile; :core stays UI-free)
 core → rust (via rust-android-gradle cargo plugin)
-meow-android-ffi → meow-{tunnel,config,dns,api,common,transport,proxy} (git dep, revision-pinned, v0.34.1 base)
+meow-android-ffi → meow-{tunnel,config,dns,api,common,transport,proxy} (git dep, revision-pinned, v0.34.2 base)
                    → lwip (meow-lwip at the same revision), jni, android_logger, redb, mimalloc
 ```
 

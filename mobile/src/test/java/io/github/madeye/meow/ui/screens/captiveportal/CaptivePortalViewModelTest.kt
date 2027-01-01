@@ -2,6 +2,7 @@ package io.github.madeye.meow.ui.screens.captiveportal
 
 import io.github.madeye.meow.preference.AddCaptivePortalRuleResult
 import io.github.madeye.meow.preference.CaptivePortalPreference
+import io.github.madeye.meow.preference.CaptivePortalRuleType
 import io.github.madeye.meow.preference.CaptivePortalStore
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -81,18 +82,66 @@ class CaptivePortalViewModelTest {
             AddCaptivePortalRuleResult.Added("+.campus.edu.cn"),
             vm.onAddRule("DOMAIN-SUFFIX,campus.edu.cn,DIRECT"),
         )
+        assertEquals(
+            AddCaptivePortalRuleResult.Added("1.2.3.5/32"),
+            vm.onAddRule("http://1.2.3.5:2060/wifidog/auth"),
+        )
         assertEquals(AddCaptivePortalRuleResult.Duplicate, vm.onAddRule("portal.hotel.example.com"))
         assertEquals(AddCaptivePortalRuleResult.Duplicate, vm.onAddRule("captive.apple.com"))
-        assertEquals(AddCaptivePortalRuleResult.Invalid, vm.onAddRule("192.168.1.1"))
+        assertEquals(AddCaptivePortalRuleResult.Duplicate, vm.onAddRule("1.2.3.4"))
+        assertEquals(AddCaptivePortalRuleResult.Invalid, vm.onAddRule("0.0.0.0/0"))
+        assertEquals(AddCaptivePortalRuleResult.Invalid, vm.onAddRule("127.0.0.1"))
         runCurrent()
 
         assertEquals(
-            listOf("portal.hotel.example.com", "+.campus.edu.cn"),
+            listOf("portal.hotel.example.com", "+.campus.edu.cn", "1.2.3.5/32"),
             vm.uiState.value.customRules,
         )
 
         vm.onRemoveRule("portal.hotel.example.com")
         runCurrent()
-        assertEquals(listOf("+.campus.edu.cn"), vm.uiState.value.customRules)
+        assertEquals(listOf("+.campus.edu.cn", "1.2.3.5/32"), vm.uiState.value.customRules)
+    }
+
+    @Test
+    fun `enforces selected rule type when adding rules`() = runTest {
+        val vm = CaptivePortalViewModel(preference())
+        backgroundScope.launch { vm.uiState.collect {} }
+        runCurrent()
+
+        assertEquals(
+            AddCaptivePortalRuleResult.Added("auth.hotel.cn"),
+            vm.onAddRule("auth.hotel.cn", CaptivePortalRuleType.Domain),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Added("+.airport.cn"),
+            vm.onAddRule("airport.cn", CaptivePortalRuleType.DomainSuffix),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Added("10.10.0.0/16"),
+            vm.onAddRule("10.10.5.6/16", CaptivePortalRuleType.IpCidr),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Added("fd00::/64"),
+            vm.onAddRule("fd00::1/64", CaptivePortalRuleType.IpCidr6),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Invalid,
+            vm.onAddRule("1.2.3.5", CaptivePortalRuleType.Domain),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Invalid,
+            vm.onAddRule("portal.hotel.cn", CaptivePortalRuleType.IpCidr),
+        )
+        assertEquals(
+            AddCaptivePortalRuleResult.Invalid,
+            vm.onAddRule("1.2.3.5", CaptivePortalRuleType.IpCidr6),
+        )
+        runCurrent()
+
+        assertEquals(
+            listOf("auth.hotel.cn", "+.airport.cn", "10.10.0.0/16", "fd00::/64"),
+            vm.uiState.value.customRules,
+        )
     }
 }

@@ -967,6 +967,7 @@ private fun SettingsRoute(
             onIpv6Change = viewModel::onIpv6Change,
             onStartOnBootChange = viewModel::onStartOnBootChange,
             onThemeModeChange = viewModel::onThemeModeChange,
+            onUpdateChannelChange = viewModel::onUpdateChannelChange,
             onPrivacyPolicy = {
                 if (!context.openUrl("https://meow-rs.github.io/meow-android/privacy-policy.html")) {
                     scope.launch { snackbarHost.showSnackbar(noApp) }
@@ -1013,7 +1014,7 @@ private fun CaptivePortalRoute(onBack: () -> Unit) {
             state = state,
             contentPadding = padding,
             onEnabledChange = viewModel::onEnabledChange,
-            onAddRule = viewModel::onAddRule,
+            onAddRule = { raw, type -> viewModel.onAddRule(raw, type) },
             onRemoveRule = viewModel::onRemoveRule,
         )
     }

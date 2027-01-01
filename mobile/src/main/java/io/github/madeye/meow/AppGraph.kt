@@ -21,6 +21,7 @@ import io.github.madeye.meow.preference.CaptivePortalPreference
 import io.github.madeye.meow.preference.ExitIpPreference
 import io.github.madeye.meow.preference.Ipv6Preference
 import io.github.madeye.meow.preference.ThemeModePreference
+import io.github.madeye.meow.preference.UpdateChannelPreference
 import io.github.madeye.meow.repo.ConfigValidator
 import io.github.madeye.meow.repo.InstalledAppsRepository
 import io.github.madeye.meow.repo.PerAppRepository
@@ -119,6 +120,9 @@ object AppGraph {
     /** Settings picks it; each Activity applies it, see `applyThemeMode`. */
     val themeMode: ThemeModePreference by lazy { ThemeModePreference() }
 
+    /** Settings picks the GitHub update channel (non-Play builds only). */
+    val updateChannel: UpdateChannelPreference by lazy { UpdateChannelPreference() }
+
     /** Settings' "Start on boot"; see [StartOnBoot]. */
     val startOnBoot: StartOnBootPreference by lazy {
         StartOnBootPreference(
@@ -207,12 +211,13 @@ object AppGraph {
                     TrafficViewModel(vpn, trafficHistory)
 
                 SettingsViewModel::class.java -> SettingsViewModel(
-                    appVersions,
+                    appVersions::read,
                     showExitIp,
                     builtinDns,
                     captivePortal,
                     ipv6,
                     themeMode,
+                    updateChannel,
                     startOnBoot,
                     // Null in the Play build, which may only update through
                     // Play. Built here, not in a lazy property: that delegate
@@ -220,7 +225,8 @@ object AppGraph {
                     latestRelease = if (BuildConfig.PLAY_STORE) {
                         null
                     } else {
-                        GitHubReleases(userAgent = "meow-android/${BuildConfig.VERSION_NAME}")::latest
+                        val releases = GitHubReleases(userAgent = "meow-android/${BuildConfig.VERSION_NAME}")
+                        releases::latest
                     },
                     installedVersion = BuildConfig.VERSION_NAME,
                 )
